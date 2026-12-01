@@ -95,4 +95,12 @@ static int __maybe_unused it87_resume(struct device *dev);
 #define class_create(name) class_create(THIS_MODULE, name)
 #endif
 
+/*
+ * devm_kzalloc_obj was added in 7.0
+ */
+#ifndef devm_kzalloc_obj
+#define devm_kzalloc_obj(dev, p, ...) \
+	((typeof(p) *)devm_kzalloc((dev), sizeof(p), \
+		__VA_OPT__(__VA_ARGS__ + ) GFP_KERNEL))
+#endif
 #endif /* COMPAT_H */
