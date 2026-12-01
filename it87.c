@@ -280,6 +280,11 @@ static inline int pci_reg_write(struct pci_dev *d, u16 off, u32 v)
 #define IT8696E_DEVID 0x8696
 #define IT8698E_DEVID 0x8698
 
+/* IT8883 eSPI-to-LPC bridge */
+#define IT8883_DEVID 0x8883
+#define IT8883_CONTROL_REG 0x22
+#define IT8883_TRANSPARENT 0x80
+
 /* Logical device 4 (Environmental Monitor) registers */
 #define IT87_ACT_REG  0x30
 #define IT87_BASE_REG 0x60
@@ -6024,6 +6029,7 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 	u16 chip_type;
 	int err;
 	bool enabled = false;
+	bool it8883;
 	bool direct_mmio;
 	bool bridge_mmio;
 	bool gigabyte_ok;
@@ -6048,7 +6054,16 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 			goto exit;
 	}
 
-	if (force_id_cnt == 1) {
+	it8883 = sioaddr == REG_4E && chip_type == IT8883_DEVID;
+	if (it8883) {
+		/* Restore bridge transparency without exiting config mode. */
+		enabled = false;
+		superio_outb(sioaddr, IT8883_CONTROL_REG, IT8883_TRANSPARENT);
+		usleep_range(1000, 2000);
+		chip_type = superio_inw(sioaddr, DEVID);
+		pr_info("IT8883 bridge at 0x%x: DEVID after recovery=0x%04x\n",
+			sioaddr, chip_type);
+	} else if (force_id_cnt == 1) {
 		/* If only one value given use for all chips */
 		if (force_id[0])
 			chip_type = force_id[0];
@@ -6171,6 +6186,9 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 	}
 
 	config = &it87_devices[sio_data->type];
+	/* Recovered chips must remain in configuration mode. */
+	if (it8883 && !has_noconf(config))
+		goto exit;
 	gigabyte_ok = gigabyte_platform_valid();
 
 	/*
