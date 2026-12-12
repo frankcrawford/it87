@@ -514,15 +514,16 @@ struct it87_devices {
 #define FEAT_NEWER_AUTOPWM	BIT(1)
 #define FEAT_OLD_AUTOPWM	BIT(2)
 #define FEAT_16BIT_FANS		BIT(3)
+/* #define FEAT_TEMP_OFFSET	BIT(4)	*//* No longer used */
 #define FEAT_TEMP_PECI		BIT(5)
 #define FEAT_TEMP_OLD_PECI	BIT(6)
 #define FEAT_FAN16_CONFIG	BIT(7)	/* Need to enable 16-bit fans */
 #define FEAT_FIVE_FANS		BIT(8)	/* Supports five fans */
-#define FEAT_VID		    BIT(9)	/* Set if chip supports VID */
+#define FEAT_VID		BIT(9)	/* Set if chip supports VID */
 #define FEAT_IN7_INTERNAL	BIT(10)	/* Set if in7 is internal */
 #define FEAT_SIX_FANS		BIT(11)	/* Supports six fans */
 #define FEAT_10_9MV_ADC		BIT(12)
-#define FEAT_AVCC3		    BIT(13)	/* Chip supports in9/AVCC3 */
+#define FEAT_AVCC3		BIT(13)	/* Chip supports in9/AVCC3 */
 #define FEAT_FIVE_PWM		BIT(14)	/* Chip supports 5 pwm chn */
 #define FEAT_SIX_PWM		BIT(15)	/* Chip supports 6 pwm chn */
 #define FEAT_PWM_FREQ2		BIT(16)	/* Separate pwm freq 2 */
@@ -534,14 +535,14 @@ struct it87_devices {
  * second SIO address. Never exit configuration mode on these
  * chips to avoid the problem.
  */
-#define FEAT_NOCONF		    BIT(19)	/* Chip conf mode enabled on startup */
+#define FEAT_NOCONF		BIT(19)	/* Chip conf mode enabled on startup */
 #define FEAT_FOUR_FANS		BIT(20)	/* Supports four fans */
 #define FEAT_FOUR_PWM		BIT(21)	/* Supports four fan controls */
 #define FEAT_FOUR_TEMP		BIT(22)
 #define FEAT_FANCTL_ONOFF	BIT(23)	/* chip has FAN_CTL ON/OFF */
-#define FEAT_NEW_TEMPMAP	BIT(24)	/* new temp input selection */
-#define FEAT_BANK_SEL		BIT(25)	/* Chip has multi-bank support */
-#define FEAT_11MV_ADC		BIT(26)
+#define FEAT_NEW_TEMPMAP	BIT(24)	/* PWM uses extended temp map */
+#define FEAT_11MV_ADC		BIT(25)
+#define FEAT_BANK_SEL		BIT(26)	/* Chip has multi-bank support */
 /*
  * MMIO access on chips seem to come in three flavors
  * MMIO (FEAT_MMIO) Accesses a preconfigured memory space.
@@ -554,17 +555,17 @@ struct it87_devices {
  * MMIO (FEAT_MMIO_H2RAM) Device has H2RAM based MMIO Access.
  * (H2RAM MMIO composes the base address differently than normal MMIO access).
 */
-#define FEAT_MMIO		    BIT(27)	/* Chip supports MMIO */
-#define FEAT_BRIDGE_MMIO    BIT(28) /* Chip Supports PCI bridge based MMIO */
-#define FEAT_MMIO_H2RAM     BIT(29) /* Chip Supports H2RAM MMIO access */
-#define FEAT_H2RAM_EX_ADDR   BIT(30) /* Chip supports 24 bit H2RAM address */
+#define FEAT_MMIO		BIT(27)	/* Chip supports MMIO */
+#define FEAT_BRIDGE_MMIO	BIT(28)	/* Chip Supports PCI bridge based MMIO */
+#define FEAT_MMIO_H2RAM		BIT(29)	/* Chip Supports H2RAM MMIO access */
+#define FEAT_H2RAM_EX_ADDR	BIT(30)	/* Chip supports 24 bit H2RAM address */
 /*
  * ECIO (FEAT_ECIO). Some chip configurations use a special I/O port pair
  * to access H2RAM on AMD systems.
  * Usually by checking if the SMFI_Enable Register is set to 0x00.
 */
-#define FEAT_ECIO_H2RAM     BIT(31) /* Chip Supports H2RAM access via ECIO */
-#define FEAT_H2RAM_DIRECT   BIT_ULL(32) /* H2RAM MMIO needs no ISA bridge */
+#define FEAT_ECIO_H2RAM		BIT(31)	/* Chip Supports H2RAM access via ECIO */
+#define FEAT_H2RAM_DIRECT	BIT_ULL(32) /* H2RAM MMIO needs no ISA bridge */
 
 static const struct it87_devices it87_devices[] = {
 	[it87] = {
@@ -653,7 +654,7 @@ static const struct it87_devices it87_devices[] = {
 		.num_temp_offset = 3,
 		.num_temp_map = 3,
 		.peci_mask = 0x07,
-		.old_peci_mask = 0x02,  /* Actually reports PCH */
+		.old_peci_mask = 0x02,	/* Actually reports PCH */
 	},
 	[it8736] = {
 		.name = "it8736",
@@ -666,7 +667,7 @@ static const struct it87_devices it87_devices[] = {
 		.num_temp_offset = 3,
 		.num_temp_map = 3,
 		.peci_mask = 0x07,
-		.old_peci_mask = 0x02,  /* Actually reports PCH */
+		.old_peci_mask = 0x02,	/* Actually reports PCH */
 	},
 	[it8738] = {
 		.name = "it8738",
@@ -988,8 +989,8 @@ static const struct it87_devices it87_devices[] = {
 
 #define has_16bit_fans(data)	((data)->features & FEAT_16BIT_FANS)
 #define has_12mv_adc(data)	((data)->features & FEAT_12MV_ADC)
-#define has_11mv_adc(data)	((data)->features & FEAT_11MV_ADC)
 #define has_10_9mv_adc(data)	((data)->features & FEAT_10_9MV_ADC)
+#define has_11mv_adc(data)	((data)->features & FEAT_11MV_ADC)
 #define has_newer_autopwm(data)	((data)->features & FEAT_NEWER_AUTOPWM)
 #define has_old_autopwm(data)	((data)->features & FEAT_OLD_AUTOPWM)
 #define has_temp_peci(data, nr)	(((data)->features & FEAT_TEMP_PECI) && \
@@ -6005,7 +6006,7 @@ static const struct attribute_group it87_group_auto_pwm = {
  * Z87X-OC.
  *
  * From other information supplied:
- * ChipIDs 0x8733, 0x8695 (early ID for IT87952E) and 0x8790 are intialised
+ * ChipIDs 0x8733, 0x8695 (early ID for IT87952E) and 0x8790 are initialised
  * and left in configuration mode, and entering and/or exiting configuration
  * mode is what causes the crash.
  *
@@ -6272,8 +6273,8 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 		snprintf(mmio_str, sizeof(mmio_str), " [MMIO at %pa]", &base);
 
 	pr_info("Found %s chip at 0x%x%s, revision %d\n",
-			it87_devices[sio_data->type].model,
-			*address, mmio_str, sio_data->revision);
+		it87_devices[sio_data->type].model,
+		*address, mmio_str, sio_data->revision);
 
 	/* in7 (VSB or VCCH5V) is always internal on some chips */
 	if (has_in7_internal(config))
@@ -6490,7 +6491,10 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 			sio_data->skip_fan |= BIT(5);
 		}
 
-		/* Check if AVCC is on VIN3 */
+		/*
+		 * in9 (AVCC3) is always internal on the IT8689E. On the
+		 * IT8686E, PINX2 bit 0 enables AVCC3 monitoring on in9.
+		 */
 		reg = superio_inb(sioaddr, IT87_SIO_PINX2_REG);
 		if (reg & BIT(0)) {
 			/* For it8686, the bit just enables AVCC3 */
