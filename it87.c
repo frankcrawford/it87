@@ -6348,6 +6348,10 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 	else
 		sio_data->skip_in |= BIT(9);
 
+	/* These chips have no VIN6: the register always reads 0xff */
+	if (sio_data->type == it8790 || sio_data->type == it8792)
+		sio_data->skip_in |= BIT(6);
+
 	if (!has_four_pwm(config))
 		sio_data->skip_pwm |= BIT(3) | BIT(4) | BIT(5);
 	else if (!has_five_pwm(config))
