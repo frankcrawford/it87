@@ -409,6 +409,12 @@ static const u8 IT87_REG_PWM_DUTY[]    = { 0x63, 0x6b, 0x73, 0x7b, 0xa3, 0xab };
 static const u8 IT87_REG_VIN[]	= { 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
 				    0x27, 0x28, 0x2f, 0x2c, 0x2d, 0x2e };
 
+/*
+ * Chips with FEAT_10BIT_ADC have two more bits per voltage: in0 to in3 in the
+ * first register, in4 to in6 and in8 in the second. in7 has none.
+ */
+static const u16 IT87_REG_VIN_LOW[]	= { 0x22d, 0x22e };
+
 #define IT87_REG_TEMP(nr)      (0x29 + (nr))
 
 #define IT87_REG_VIN_MAX(nr)   (0x30 + (nr) * 2)
@@ -571,6 +577,7 @@ struct it87_devices {
 */
 #define FEAT_ECIO_H2RAM		BIT(31)	/* Chip Supports H2RAM access via ECIO */
 #define FEAT_H2RAM_DIRECT	BIT_ULL(32) /* H2RAM MMIO needs no ISA bridge */
+#define FEAT_10BIT_ADC		BIT_ULL(33) /* Two more bits per voltage */
 
 static const struct it87_devices it87_devices[] = {
 	[it87] = {
@@ -947,7 +954,8 @@ static const struct it87_devices it87_devices[] = {
 		.features = FEAT_NEWER_AUTOPWM | FEAT_12MV_ADC | FEAT_16BIT_FANS
 		  | FEAT_SIX_FANS | FEAT_NEW_TEMPMAP
 		  | FEAT_IN7_INTERNAL | FEAT_SIX_PWM | FEAT_PWM_FREQ2
-		  | FEAT_SIX_TEMP | FEAT_BANK_SEL | FEAT_AVCC3 | FEAT_MMIO,
+		  | FEAT_SIX_TEMP | FEAT_BANK_SEL | FEAT_AVCC3 | FEAT_MMIO
+		  | FEAT_10BIT_ADC,
 		.num_temp_limit = 6,
 		.num_temp_offset = 6,
 		.num_temp_map = 7,
@@ -972,7 +980,8 @@ static const struct it87_devices it87_devices[] = {
 		.features = FEAT_NEWER_AUTOPWM | FEAT_12MV_ADC | FEAT_16BIT_FANS
 		  | FEAT_SIX_FANS | FEAT_NEW_TEMPMAP
 		  | FEAT_IN7_INTERNAL | FEAT_SIX_PWM | FEAT_PWM_FREQ2
-		  | FEAT_SIX_TEMP | FEAT_BANK_SEL | FEAT_AVCC3 | FEAT_MMIO,
+		  | FEAT_SIX_TEMP | FEAT_BANK_SEL | FEAT_AVCC3 | FEAT_MMIO
+		  | FEAT_10BIT_ADC,
 		.num_temp_limit = 6,
 		.num_temp_offset = 6,
 		.num_temp_map = 7,
@@ -994,6 +1003,7 @@ static const struct it87_devices it87_devices[] = {
 
 #define has_16bit_fans(data)	((data)->features & FEAT_16BIT_FANS)
 #define has_12mv_adc(data)	((data)->features & FEAT_12MV_ADC)
+#define has_10bit_adc(data)	((data)->features & FEAT_10BIT_ADC)
 #define has_10_9mv_adc(data)	((data)->features & FEAT_10_9MV_ADC)
 #define has_11mv_adc(data)	((data)->features & FEAT_11MV_ADC)
 #define has_newer_autopwm(data)	((data)->features & FEAT_NEWER_AUTOPWM)
@@ -1142,6 +1152,7 @@ struct it87_data {
 	u16 in_internal;	/* Bitfield, internal sensors (for labels) */
 	u16 has_in;		/* Bitfield, voltage sensors enabled */
 	u8 in[NUM_VIN][3];	/* [nr][0]=in, [1]=min, [2]=max */
+	u8 in_low[NUM_VIN];	/* Two lowest bits of in, or 0 */
 	bool need_in7_reroute;
 	u8 has_fan;		/* Bitfield, fans enabled */
 	u16 fan[NUM_FAN][2];	/* Register values, [nr][0]=fan, [1]=min */
@@ -3798,6 +3809,19 @@ static void it87_restore_firmware_state(void *arg)
 			err);
 }
 
+static void it87_update_in_low(struct it87_data *data)
+{
+	u8 low = data->read(data, IT87_REG_VIN_LOW[0]);
+	u8 high = data->read(data, IT87_REG_VIN_LOW[1]);
+	int i;
+
+	for (i = 0; i < 4; i++)
+		data->in_low[i] = (low >> (i * 2)) & 0x03;
+	for (i = 0; i < 3; i++)
+		data->in_low[4 + i] = (high >> (i * 2)) & 0x03;
+	data->in_low[8] = high >> 6;
+}
+
 static struct it87_data *it87_update_device(struct device *dev)
 {
 	struct it87_data *data = dev_get_drvdata(dev);
@@ -3836,6 +3860,8 @@ static struct it87_data *it87_update_device(struct device *dev)
 			data->in[i][1] = data->read(data, IT87_REG_VIN_MIN(i));
 			data->in[i][2] = data->read(data, IT87_REG_VIN_MAX(i));
 		}
+		if (has_10bit_adc(data))
+			it87_update_in_low(data);
 
 		for (i = 0; i < NUM_FAN; i++) {
 			/* Skip disabled fans */
@@ -3941,6 +3967,13 @@ static ssize_t show_in(struct device *dev, struct device_attribute *attr,
 
 	if (IS_ERR(data))
 		return PTR_ERR(data);
+
+	if (index == 0) {
+		int val = data->in[nr][0] * 4 + data->in_low[nr];
+
+		return sprintf(buf, "%d\n",
+			       DIV_ROUND_CLOSEST(val * adc_lsb(data, nr), 40));
+	}
 
 	return sprintf(buf, "%d\n", in_from_reg(data, nr, data->in[nr][index]));
 }
