@@ -484,6 +484,21 @@ static const u16 IT87_IT57XX_V2_TACH_MSB[] = { 0xc11, 0xc13, 0xc15, 0xc17 };
 #define IT87_EXTVEC_B3_ENABLE(nr) \
 	(0x31c + (nr) * 0x10)
 
+/*
+ * IT8688E rev.0/1 extra vectors (Gigabyte Smart Fan 5 multi-point curves).
+ * Each of pwm1..pwm5 has three 4-byte vectors in bank 2:
+ *   +0 start temperature (unsigned degC)
+ *   +1 slope: bit 7 = vector enabled, bits 6:0 = slope in 1/8 PWM per degC
+ *   +2 bits 7:5 = temperature input, bits 4:0 = hysteresis (mirrors primary)
+ *   +3 bit 7 = slope is negative
+ * and the full-speed temperature of the curve at 0x21c + nr * 0x10.
+ */
+#define IT87_R1_NUM_EXTVEC		3
+#define IT87_R1_NUM_EXTVEC_PWM		5
+#define IT87_R1_EXTVEC(nr, vec)		(0x210 + (nr) * 0x10 + (vec) * 4)
+#define IT87_R1_EXTVEC_FULL(nr)		(0x21c + (nr) * 0x10)
+#define IT87_R1_EXTVEC_ENABLE		BIT(7)
+
 static const u8 IT87_REG_AUTO_BASE[] = { 0x60, 0x68, 0x70, 0x78, 0xa0, 0xa8 };
 
 #define IT87_REG_AUTO_TEMP(nr, i) (IT87_REG_AUTO_BASE[nr] + (i))
@@ -1070,6 +1085,7 @@ struct it87_data {
 	enum chips type;
 	u64 features;
 	u8 revision;
+	bool r1_extvec;		/* IT8688E rev.0/1 Gigabyte extra vectors */
 	u8 peci_mask;
 	u8 old_peci_mask;
 
@@ -3255,9 +3271,10 @@ static bool it87_uses_h2ram_vectors(const struct it87_data *data, int nr)
 
 static bool it87_needs_extra_vector_disable(const struct it87_data *data)
 {
-	return gigabyte_platform_valid() &&
-	       (data->type == it8689 ||
-	        (data->type == it8688 && data->revision >= 0x02));
+	return data->r1_extvec ||
+	       (gigabyte_platform_valid() &&
+		(data->type == it8689 ||
+		 (data->type == it8688 && data->revision >= 0x02)));
 }
 
 static u16 it87_h2ram_vector_base(const struct it87_data *data, int nr)
@@ -3585,6 +3602,20 @@ static void it87_disable_extra_vectors(struct it87_data *data, int nr)
 	if (!it87_needs_extra_vector_disable(data))
 		return;
 
+	if (data->r1_extvec) {
+		if (nr >= IT87_R1_NUM_EXTVEC_PWM)
+			return;
+		for (i = 0; i < IT87_R1_NUM_EXTVEC; i++) {
+			reg = IT87_R1_EXTVEC(nr, i) + 1;
+			if (!data->extvec_enable_saved[nr])
+				data->extvec_saved[nr][i] = data->read(data, reg);
+			data->write(data, reg, data->read(data, reg) &
+				    ~IT87_R1_EXTVEC_ENABLE);
+		}
+		data->extvec_enable_saved[nr] = true;
+		return;
+	}
+
 	if (!data->extvec_enable_saved[nr]) {
 		for (i = 0; i < 3; i++)
 			data->extvec_saved[nr][i] = data->read(data,
@@ -3610,6 +3641,20 @@ static void it87_restore_extra_vectors(struct it87_data *data, int nr,
 
 	if (!data->extvec_enable_saved[nr])
 		return;
+
+	if (data->r1_extvec) {
+		/* Only the enable bits; the curve itself may have been edited. */
+		for (i = 0; i < IT87_R1_NUM_EXTVEC; i++) {
+			u16 reg = IT87_R1_EXTVEC(nr, i) + 1;
+
+			data->write(data, reg,
+				    (data->read(data, reg) & ~IT87_R1_EXTVEC_ENABLE) |
+				    (data->extvec_saved[nr][i] & IT87_R1_EXTVEC_ENABLE));
+		}
+		if (release)
+			data->extvec_enable_saved[nr] = false;
+		return;
+	}
 
 	for (i = 0; i < 3; i++)
 		data->write(data, IT87_EXTVEC_B2_ENABLE(nr, i),
@@ -7371,6 +7416,14 @@ static int it87_probe(struct platform_device *pdev)
 		data->features &= ~FEAT_BRIDGE_MMIO;
 		data->features |= FEAT_MMIO;
 	}
+
+	/*
+	 * On rev.0/1 the manual duty register is also the primary vector's
+	 * Start PWM, and the BIOS curve continues in extra vectors. Use the
+	 * snapshot-backed manual mode so leaving manual mode restores both.
+	 */
+	data->r1_extvec = data->type == it8688 && data->revision < 0x02 &&
+			  gigabyte_platform_valid();
 
 	switch(data->type)
 	{
