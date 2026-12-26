@@ -6481,7 +6481,8 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 	}
 	else if (sio_data->type == it8620 || sio_data->type == it8628 ||
 		 sio_data->type == it8686 ||
-		 sio_data->type == it8688 || sio_data->type == it8689) {
+		 sio_data->type == it8688 || sio_data->type == it8689 ||
+		 sio_data->type == it8696 || sio_data->type == it8698) {
 		int reg;
 
 		superio_select(sioaddr, GPIO);
@@ -6523,15 +6524,18 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 		}
 
 		/*
-		 * in9 (AVCC3) is always internal on the IT8689E. On the
-		 * IT8686E, PINX2 bit 0 enables AVCC3 monitoring on in9.
+		 * On the IT8686E and later, PINX2 bit 0 enables AVCC3
+		 * monitoring on in9. Without it in9 always reads 0x80,
+		 * which would show up as 3.07 V.
 		 */
 		reg = superio_inb(sioaddr, IT87_SIO_PINX2_REG);
 		if (reg & BIT(0)) {
 			/* For it8686, the bit just enables AVCC3 */
 			if (sio_data->type != it8686 &&
 			    sio_data->type != it8688 &&
-			    sio_data->type != it8689)
+			    sio_data->type != it8689 &&
+			    sio_data->type != it8696 &&
+			    sio_data->type != it8698)
 				sio_data->internal |= BIT(0);
 		} else {
 			sio_data->internal &= ~BIT(3);
