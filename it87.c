@@ -6976,6 +6976,14 @@ static void it87_detect_h2ram_smartfan(struct device *dev,
 				data->it57xx_version = 2;
 				data->it57xx_fans = data->ecio_h2ram ? 2 : 4;
 			}
+
+			/*
+			 * The SIV fan count includes the eight fans of the
+			 * IT87xx/IT879x chips; the rest are IT57xx channels.
+			 * Don't expose channels the board doesn't wire up.
+			 */
+			if (data->it57xx_fans > data->siv_fan_count - 8)
+				data->it57xx_fans = data->siv_fan_count - 8;
 		}
 	}
 
