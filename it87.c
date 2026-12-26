@@ -484,6 +484,21 @@ static const u16 IT87_IT57XX_V2_TACH_MSB[] = { 0xc11, 0xc13, 0xc15, 0xc17 };
 #define IT87_EXTVEC_B3_ENABLE(nr) \
 	(0x31c + (nr) * 0x10)
 
+/*
+ * IT8688E rev.0/1 extra vectors (Gigabyte Smart Fan 5 multi-point curves).
+ * Each of pwm1..pwm5 has three 4-byte vectors in bank 2:
+ *   +0 start temperature (unsigned degC)
+ *   +1 slope: bit 7 = vector enabled, bits 6:0 = slope in 1/8 PWM per degC
+ *   +2 bits 7:5 = temperature input, bits 4:0 = hysteresis (mirrors primary)
+ *   +3 bit 7 = slope is negative
+ * and the full-speed temperature of the curve at 0x21c + nr * 0x10.
+ */
+#define IT87_R1_NUM_EXTVEC		3
+#define IT87_R1_NUM_EXTVEC_PWM		5
+#define IT87_R1_EXTVEC(nr, vec)		(0x210 + (nr) * 0x10 + (vec) * 4)
+#define IT87_R1_EXTVEC_FULL(nr)		(0x21c + (nr) * 0x10)
+#define IT87_R1_EXTVEC_ENABLE		BIT(7)
+
 static const u8 IT87_REG_AUTO_BASE[] = { 0x60, 0x68, 0x70, 0x78, 0xa0, 0xa8 };
 
 #define IT87_REG_AUTO_TEMP(nr, i) (IT87_REG_AUTO_BASE[nr] + (i))
@@ -1066,10 +1081,11 @@ struct it87_sio_data {
  * The structure is dynamically allocated.
  */
 struct it87_data {
-	const struct attribute_group *groups[8];
+	const struct attribute_group *groups[9];
 	enum chips type;
 	u64 features;
 	u8 revision;
+	bool r1_extvec;		/* IT8688E rev.0/1 Gigabyte extra vectors */
 	u8 peci_mask;
 	u8 old_peci_mask;
 
@@ -3255,9 +3271,10 @@ static bool it87_uses_h2ram_vectors(const struct it87_data *data, int nr)
 
 static bool it87_needs_extra_vector_disable(const struct it87_data *data)
 {
-	return gigabyte_platform_valid() &&
-	       (data->type == it8689 ||
-	        (data->type == it8688 && data->revision >= 0x02));
+	return data->r1_extvec ||
+	       (gigabyte_platform_valid() &&
+		(data->type == it8689 ||
+		 (data->type == it8688 && data->revision >= 0x02)));
 }
 
 static u16 it87_h2ram_vector_base(const struct it87_data *data, int nr)
@@ -3585,6 +3602,20 @@ static void it87_disable_extra_vectors(struct it87_data *data, int nr)
 	if (!it87_needs_extra_vector_disable(data))
 		return;
 
+	if (data->r1_extvec) {
+		if (nr >= IT87_R1_NUM_EXTVEC_PWM)
+			return;
+		for (i = 0; i < IT87_R1_NUM_EXTVEC; i++) {
+			reg = IT87_R1_EXTVEC(nr, i) + 1;
+			if (!data->extvec_enable_saved[nr])
+				data->extvec_saved[nr][i] = data->read(data, reg);
+			data->write(data, reg, data->read(data, reg) &
+				    ~IT87_R1_EXTVEC_ENABLE);
+		}
+		data->extvec_enable_saved[nr] = true;
+		return;
+	}
+
 	if (!data->extvec_enable_saved[nr]) {
 		for (i = 0; i < 3; i++)
 			data->extvec_saved[nr][i] = data->read(data,
@@ -3610,6 +3641,20 @@ static void it87_restore_extra_vectors(struct it87_data *data, int nr,
 
 	if (!data->extvec_enable_saved[nr])
 		return;
+
+	if (data->r1_extvec) {
+		/* Only the enable bits; the curve itself may have been edited. */
+		for (i = 0; i < IT87_R1_NUM_EXTVEC; i++) {
+			u16 reg = IT87_R1_EXTVEC(nr, i) + 1;
+
+			data->write(data, reg,
+				    (data->read(data, reg) & ~IT87_R1_EXTVEC_ENABLE) |
+				    (data->extvec_saved[nr][i] & IT87_R1_EXTVEC_ENABLE));
+		}
+		if (release)
+			data->extvec_enable_saved[nr] = false;
+		return;
+	}
 
 	for (i = 0; i < 3; i++)
 		data->write(data, IT87_EXTVEC_B2_ENABLE(nr, i),
@@ -6011,6 +6056,180 @@ static const struct attribute_group it87_group_auto_pwm = {
 };
 
 /*
+ * IT8688E rev.0/1 extra vectors (see IT87_R1_EXTVEC). Attribute index is
+ * nr * IT87_R1_NUM_EXTVEC + vector; attribute nr selects the field.
+ */
+enum { R1V_ENABLE, R1V_TEMP, R1V_SLOPE, R1V_NEGATIVE, R1V_TEMP_INPUT, R1V_FULL };
+
+static ssize_t show_r1_extvec(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+	struct it87_data *data = dev_get_drvdata(dev);
+	int nr = sa->index / IT87_R1_NUM_EXTVEC;
+	u16 base = IT87_R1_EXTVEC(nr, sa->index % IT87_R1_NUM_EXTVEC);
+	int err, val = 0;
+
+	err = it87_lock(data);
+	if (err)
+		return err;
+	switch (sa->nr) {
+	case R1V_ENABLE:
+		val = !!(data->read(data, base + 1) & IT87_R1_EXTVEC_ENABLE);
+		break;
+	case R1V_TEMP:
+		val = data->read(data, base) * 1000;
+		break;
+	case R1V_SLOPE:
+		val = data->read(data, base + 1) & 0x7f;
+		break;
+	case R1V_NEGATIVE:
+		val = !!(data->read(data, base + 3) & BIT(7));
+		break;
+	case R1V_TEMP_INPUT:	/* 1-based, like pwmN_auto_channels_temp */
+		val = ((data->read(data, base + 2) >> 5) & 0x07) + 1;
+		break;
+	case R1V_FULL:
+		val = data->read(data, IT87_R1_EXTVEC_FULL(nr)) * 1000;
+		break;
+	}
+	it87_unlock(data);
+	return sprintf(buf, "%d\n", val);
+}
+
+static ssize_t set_r1_extvec(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+	struct it87_data *data = dev_get_drvdata(dev);
+	int nr = sa->index / IT87_R1_NUM_EXTVEC;
+	u16 base = IT87_R1_EXTVEC(nr, sa->index % IT87_R1_NUM_EXTVEC);
+	long val;
+	int err;
+	u8 reg;
+
+	if (kstrtol(buf, 10, &val) < 0)
+		return -EINVAL;
+	switch (sa->nr) {
+	case R1V_ENABLE:
+	case R1V_NEGATIVE:
+		if (val < 0 || val > 1)
+			return -EINVAL;
+		break;
+	case R1V_TEMP:
+	case R1V_FULL:
+		if (val < 0 || val > 255000)
+			return -EINVAL;
+		val = DIV_ROUND_CLOSEST(val, 1000);
+		break;
+	case R1V_SLOPE:
+		if (val < 0 || val > 0x7f)
+			return -EINVAL;
+		break;
+	case R1V_TEMP_INPUT:
+		if (val < 1 || val > data->pwm_num_temp_map)
+			return -EINVAL;
+		val--;
+		break;
+	}
+
+	err = it87_lock(data);
+	if (err)
+		return err;
+	/* While software owns the channel the vectors stay disabled. */
+	if (sa->nr == R1V_ENABLE && (data->pwm_override_mask & BIT(nr))) {
+		it87_unlock(data);
+		return -EBUSY;
+	}
+	switch (sa->nr) {
+	case R1V_ENABLE:
+		reg = data->read(data, base + 1) & ~IT87_R1_EXTVEC_ENABLE;
+		data->write(data, base + 1, reg | (val ? IT87_R1_EXTVEC_ENABLE : 0));
+		break;
+	case R1V_TEMP:
+		data->write(data, base, val);
+		break;
+	case R1V_SLOPE:
+		reg = data->read(data, base + 1) & IT87_R1_EXTVEC_ENABLE;
+		data->write(data, base + 1, reg | val);
+		break;
+	case R1V_NEGATIVE:
+		reg = data->read(data, base + 3) & ~BIT(7);
+		data->write(data, base + 3, reg | (val ? BIT(7) : 0));
+		break;
+	case R1V_TEMP_INPUT:
+		reg = data->read(data, base + 2) & 0x1f;
+		data->write(data, base + 2, reg | (val << 5));
+		break;
+	case R1V_FULL:
+		data->write(data, IT87_R1_EXTVEC_FULL(nr), val);
+		break;
+	}
+	it87_unlock(data);
+	return count;
+}
+
+#define R1V_ATTR(n, v, name, field) \
+	static SENSOR_DEVICE_ATTR_2(pwm##n##_auto_vector##v##_##name, \
+		S_IRUGO | S_IWUSR, show_r1_extvec, set_r1_extvec, field, \
+		((n) - 1) * IT87_R1_NUM_EXTVEC + (v) - 1)
+#define R1V_VECTOR(n, v) \
+	R1V_ATTR(n, v, enable, R1V_ENABLE); \
+	R1V_ATTR(n, v, temp, R1V_TEMP); \
+	R1V_ATTR(n, v, slope, R1V_SLOPE); \
+	R1V_ATTR(n, v, slope_negative, R1V_NEGATIVE); \
+	R1V_ATTR(n, v, channels_temp, R1V_TEMP_INPUT)
+#define R1V_CHANNEL(n) \
+	R1V_VECTOR(n, 1); R1V_VECTOR(n, 2); R1V_VECTOR(n, 3); \
+	static SENSOR_DEVICE_ATTR_2(pwm##n##_auto_vector_full_temp, \
+		S_IRUGO | S_IWUSR, show_r1_extvec, set_r1_extvec, R1V_FULL, \
+		((n) - 1) * IT87_R1_NUM_EXTVEC)
+
+R1V_CHANNEL(1);
+R1V_CHANNEL(2);
+R1V_CHANNEL(3);
+R1V_CHANNEL(4);
+R1V_CHANNEL(5);
+
+#define R1V_VECTOR_ATTRS(n, v) \
+	&sensor_dev_attr_pwm##n##_auto_vector##v##_enable.dev_attr.attr, \
+	&sensor_dev_attr_pwm##n##_auto_vector##v##_temp.dev_attr.attr, \
+	&sensor_dev_attr_pwm##n##_auto_vector##v##_slope.dev_attr.attr, \
+	&sensor_dev_attr_pwm##n##_auto_vector##v##_slope_negative.dev_attr.attr, \
+	&sensor_dev_attr_pwm##n##_auto_vector##v##_channels_temp.dev_attr.attr
+#define R1V_CHANNEL_ATTRS(n) \
+	R1V_VECTOR_ATTRS(n, 1), R1V_VECTOR_ATTRS(n, 2), R1V_VECTOR_ATTRS(n, 3), \
+	&sensor_dev_attr_pwm##n##_auto_vector_full_temp.dev_attr.attr
+
+static struct attribute *it87_attributes_r1_extvec[] = {
+	R1V_CHANNEL_ATTRS(1),
+	R1V_CHANNEL_ATTRS(2),
+	R1V_CHANNEL_ATTRS(3),
+	R1V_CHANNEL_ATTRS(4),
+	R1V_CHANNEL_ATTRS(5),
+	NULL,
+};
+
+static umode_t it87_r1_extvec_is_visible(struct kobject *kobj,
+					 struct attribute *attr, int index)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct it87_data *data = dev_get_drvdata(dev);
+	struct device_attribute *da =
+		container_of(attr, struct device_attribute, attr);
+	int nr = to_sensor_dev_attr_2(da)->index / IT87_R1_NUM_EXTVEC;
+
+	if (!data->r1_extvec || !(data->has_pwm & BIT(nr)))
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group it87_group_r1_extvec = {
+	.attrs = it87_attributes_r1_extvec,
+	.is_visible = it87_r1_extvec_is_visible,
+};
+
+/*
  * Original explanation:
  * On various Gigabyte AM4 boards (AB350, AX370), the second Super-IO chip
  * (IT8792E) needs to be in configuration mode before accessing the first
@@ -7372,6 +7591,14 @@ static int it87_probe(struct platform_device *pdev)
 		data->features |= FEAT_MMIO;
 	}
 
+	/*
+	 * On rev.0/1 the manual duty register is also the primary vector's
+	 * Start PWM, and the BIOS curve continues in extra vectors. Use the
+	 * snapshot-backed manual mode so leaving manual mode restores both.
+	 */
+	data->r1_extvec = data->type == it8688 && data->revision < 0x02 &&
+			  gigabyte_platform_valid();
+
 	switch(data->type)
 	{
 	case it87:
@@ -7524,6 +7751,13 @@ static int it87_probe(struct platform_device *pdev)
 		    data->h2ram_sf_gen == IT87_H2RAM_SF_NONE)
 			data->groups[data->has_noise ? 6 : 5] =
 				&it87_group_auto_pwm;
+		if (data->r1_extvec && data->h2ram_sf_gen == IT87_H2RAM_SF_NONE) {
+			int g = 0;
+
+			while (data->groups[g])
+				g++;
+			data->groups[g] = &it87_group_r1_extvec;
+		}
 	}
 
 	/*
