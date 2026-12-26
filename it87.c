@@ -4132,6 +4132,8 @@ static int get_temp_type(struct it87_data *data, int index)
 		case it8686:
 		case it8688:
 		case it8689:
+		case it8696:
+		case it8698:
 			if (src1 < 9)
 				type = temp_types_8686[index][src1];
 			break;
