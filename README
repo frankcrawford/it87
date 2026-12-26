@@ -86,13 +86,25 @@ Module Parameters
 * ignore_resource_conflict
 
   Similar to acpi_enforce_resources=lax, but only affects this driver.
-  ACPI resource conflicts are ignored if this parameter is provided and
-  set to 1.
-  Provided since there are reports that system-wide acpi_enfore_resources=lax
-  can result in boot failures on some systems.
-  Note: This is inherently risky since it means that both ACPI and this driver
-  may access the chip at the same time. This can result in race conditions and,
-  worst case, result in unexpected system reboots.
+  Defaults to 0. Set to 1 to manually ignore ACPI I/O resource conflicts
+  that would otherwise prevent the driver from loading. On Gigabyte
+  motherboards, this also permits access if a required Super I/O
+  firmware mutex or its interface cannot be resolved. Discovered mutexes
+  and the ACPI Global Lock are still used; failed lock acquisitions
+  are not ignored. This does not bypass kernel I/O resource reservations
+  or change system-wide ACPI resource enforcement.
+
+  On Gigabyte motherboards, conflicts on indexed HWM I/O are automatically
+  allowed only when the recognized GSWApp firmware interface uses the
+  Global Lock for both the Field and IndexField at the affected I/O pair.
+  The pair is matched to the firmware-assigned address, not a fixed port.
+  Missing, unfamiliar or NoLock firmware interfaces retain normal ACPI
+  resource enforcement and require this option if a conflict exists.
+  The separate ECIO mailbox and I/O conflicts on other motherboards remain
+  subject to normal ACPI resource enforcement unless this option is set.
+
+  Only use the manual override if necessary. Ignoring resource conflicts
+  without synchronization can cause race conditions.
 
 * mmio [bool] "Controls MMIO feature, on by default, use mmio=off to disable"
 
@@ -155,6 +167,37 @@ Add USB2DACUP voltage setting and monitoring (for certain boards with this featu
 
 CHANGELOG:
 =========
+
+SUPPORT NOTE - Dec 2026
+============
+
+Adds ACPI Global Lock synchronization for indexed HWM I/O on Gigabyte
+motherboards, including the indexed I/O portion of hybrid H2RAM backends.
+The lock is held across the HWM transaction rather than individual port
+accesses. Recognized firmware mutexes (MUT0, SIOK and DBS3) are also used
+for Super I/O configuration access when present. An incomplete firmware
+configuration interface, a missing required mutex or an ACPI I/O conflict
+with no recognized configuration mutex prevents access by default.
+The ignore_resource_conflict parameter allows these cases at user
+request, without disabling discovered mutexes. Lock acquisition failures
+still prevent access, and an initial HWM access failure is propagated to
+module initialization. Where SMBus shadowing must be disabled for indexed
+HWM I/O, the SIO reservation is held until its configuration is restored,
+including on non-Gigabyte boards.
+
+The motherboard-specific ACPI resource conflict whitelist has been
+removed. With ACPI enabled, indexed HWM I/O conflicts on Gigabyte boards
+are handled automatically only for recognized firmware using the Global
+Lock at the affected ports. NoLock or unrecognized firmware retains
+normal ACPI resource enforcement, with the explicit override available.
+Separate SIO1 and SIO2 configuration mutexes are supported using their
+firmware-assigned port pairs (SP1O and SP2O). ECIO conflicts and conflicts
+on other boards remain subject to normal ACPI resource enforcement.
+
+This allows it87 and gigabyte_wmi to coexist when their indexed HWM
+accesses use the same ACPI locks. Non-cooperating AML and SMM accesses
+are not synchronized. MMIO-only HWM resource handling and kernel I/O
+resource reservations are unchanged.
 
 SUPPORT NOTE - Nov 2026
 ============
@@ -509,14 +552,7 @@ Module Parameters
 
 * ignore_resource_conflict
 
-  Similar to acpi_enforce_resources=lax, but only affects this driver.
-  ACPI resource conflicts are ignored if this parameter is provided and
-  set to 1.
-  Provided since there are reports that system-wide acpi_enfore_resources=lax
-  can result in boot failures on some systems.
-  Note: This is inherently risky since it means that both ACPI and this driver
-  may access the chip at the same time. This can result in race conditions and,
-  worst case, result in unexpected system reboots.
+  See the current Module Parameters section above.
 
 * mmio
 
