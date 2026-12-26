@@ -4008,6 +4008,25 @@ static SENSOR_DEVICE_ATTR_2(in10_input, S_IRUGO, show_in, NULL, 10, 0);
 static SENSOR_DEVICE_ATTR_2(in11_input, S_IRUGO, show_in, NULL, 11, 0);
 static SENSOR_DEVICE_ATTR_2(in12_input, S_IRUGO, show_in, NULL, 12, 0);
 
+/*
+ * Gigabyte's BIOSes set the high limit for the voltage regulator to 129 to
+ * 150 degrees C on boards with these chips and turn its alarm on, so the
+ * limit must be an unsigned number.
+ */
+static bool it87_temp_max_unsigned(const struct it87_data *data)
+{
+	switch (data->type) {
+	case it8686:
+	case it8688:
+	case it8689:
+	case it8696:
+	case it8698:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* Up to 6 temperatures */
 static ssize_t show_temp(struct device *dev, struct device_attribute *attr,
 			 char *buf)
@@ -4016,11 +4035,16 @@ static ssize_t show_temp(struct device *dev, struct device_attribute *attr,
 	int nr = sattr->nr;
 	int index = sattr->index;
 	struct it87_data *data = it87_update_device(dev);
+	int reg;
 
 	if (IS_ERR(data))
 		return PTR_ERR(data);
 
-	return sprintf(buf, "%d\n", TEMP_FROM_REG(data->temp[nr][index]));
+	reg = data->temp[nr][index];
+	if (index == 2 && it87_temp_max_unsigned(data))
+		reg = (u8)reg;
+
+	return sprintf(buf, "%d\n", TEMP_FROM_REG(reg));
 }
 
 static ssize_t set_temp(struct device *dev, struct device_attribute *attr,
@@ -4060,7 +4084,11 @@ static ssize_t set_temp(struct device *dev, struct device_attribute *attr,
 		break;
 	}
 
-	data->temp[nr][index] = TEMP_TO_REG(val);
+	if (index == 2 && it87_temp_max_unsigned(data))
+		data->temp[nr][index] =
+			DIV_ROUND_CLOSEST(clamp_val(val, 0, 255000), 1000);
+	else
+		data->temp[nr][index] = TEMP_TO_REG(val);
 	data->write(data, reg, data->temp[nr][index]);
 	it87_unlock(data);
 	return count;
