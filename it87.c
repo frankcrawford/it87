@@ -1092,7 +1092,7 @@ struct it87_data {
 	u8 it57xx_fans;
 	u8 h2ram_pwm_mode[IT87_H2RAM_MAX_FANS];
 	bool h2ram_vector_saved[IT87_H2RAM_MAX_FANS];
-	/* start temp, full temp, start PWM, slope LSB, slope MSB */
+	/* start temp, full temp, start PWM, slope LSB, G2 off/G3 slope MSB */
 	u8 h2ram_primary_saved[IT87_H2RAM_MAX_FANS][5];
 	u8 h2ram_extra_start_saved[IT87_H2RAM_MAX_FANS]
 				      [IT87_H2RAM_MAX_EXTRA_VECTORS];
@@ -3498,7 +3498,7 @@ static void it87_h2ram_save_vector(struct it87_data *data, int nr)
 	data->h2ram_primary_saved[nr][3] = data->read(data, base + 5);
 
 	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G2) {
-		data->h2ram_primary_saved[nr][4] = 0;
+		data->h2ram_primary_saved[nr][4] = data->read(data, base + 1);
 		for (i = 0; i < 3; i++)
 			data->h2ram_extra_start_saved[nr][i] =
 				data->read(data, base + 6 + i * 2);
@@ -3531,6 +3531,7 @@ static void it87_h2ram_set_manual(struct it87_data *data, int nr, u8 pwm)
 		data->write(data, base + 3, 0x7f); /* full-speed temp */
 		data->write(data, base + 4, pwm);  /* direct duty */
 		data->write(data, base + 5, 0x00); /* primary slope */
+		data->write(data, base + 1, 0x00); /* fan-off temp */
 	} else {
 		/* G3 explicitly disables an extra vector when Start Temp == 0x64. */
 		for (i = 0; i < IT87_H2RAM_MAX_EXTRA_VECTORS; i++)
@@ -3572,6 +3573,9 @@ static void it87_h2ram_restore_vector(struct it87_data *data, int nr,
 	data->write(data, base + 4, data->h2ram_primary_saved[nr][2]);
 	data->write(data, base + 3, data->h2ram_primary_saved[nr][1]);
 	data->write(data, base + 2, data->h2ram_primary_saved[nr][0]);
+
+	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G2)
+		data->write(data, base + 1, data->h2ram_primary_saved[nr][4]);
 
 	if (release)
 		data->h2ram_vector_saved[nr] = false;
