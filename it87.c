@@ -2836,8 +2836,9 @@ static int it87_h2_global_suspend(int idx)
 	}
 
 	for (i = 0; i < 2; i++) {
+		/* device_is_bound() is only exported since Linux 6.12. */
 		if (h->have[i] && it87_pdev[i] &&
-		    device_is_bound(&it87_pdev[i]->dev))
+		    platform_get_drvdata(it87_pdev[i]))
 			slots |= BIT(i);
 	}
 	h->suspended_slots |= BIT(idx);
