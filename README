@@ -20,19 +20,46 @@ Note that when upgrading make sure to run sudo ./dkms-remove.sh
 before updating local git repo. Otherwise old module may not be removed.
 If this is the case, remove module manually using dkms commands.
 
-Secondary Installation of Optional Labels for Gigabyte Boards
--------------------------------------------------------------
+Optional Sensor Labels
+----------------------
 
-To install:
+The files in "Sensors configs" give the sensors the names they have on the
+board and scale the voltages. The driver works without them. Only programs
+that read sensors.d files use them, for example "sensors".
+
+This prints the name of your board:
+
+* cat /sys/class/dmi/id/board_name
+
+Gigabyte boards:
+
+With the driver loaded, the installer finds the labels for your board and
+installs them. See "Sensors configs/Gigabyte/README.md" for its options.
 
 * cd "Sensors configs/Gigabyte"
 * sudo ./install-sensorsd.sh
 
-Note that these labels are entirely optional.
-They're designed to give you appropriate sensor mappings and properly scaled voltage readouts.
-They're only read by applications aware of sensors.d configuration files.
-Finally, the old configs have been moved to "Sensors configs/old configs"
-for the older sensors.d maps of certain Gigabyte Motherboards.
+To remove them:
+
+* sudo ./install-sensorsd.sh --uninstall
+
+ASUS boards with an IT8655E or IT8665E:
+
+The table in "Sensors configs/ASUS/README.md" says which file is for your
+board. Copy it to /etc/sensors.d, for example for the PRIME X470-PRO:
+
+* sudo cp "Sensors configs/ASUS/PRIME-X470-PRO.conf" /etc/sensors.d/it87.conf
+
+Other boards:
+
+The files directly in "Sensors configs" are for one board, mini PC or NAS
+each, named at the top of the file. Copy it in the same way.
+
+Run "sensors" afterwards to see the names. Some files also set limits, which
+"sudo sensors -s" writes to the chip. To remove the labels of a copied file,
+delete it from /etc/sensors.d.
+
+"Sensors configs/old configs" has the older files for some Gigabyte boards.
 
 Manual Installation (without DKMS)
 ----------------------------------
@@ -221,7 +248,7 @@ nor are the available through libsensors. This is down to them using decibels fo
 You can still query them directly and use the values as you see fit.
 
 Adds full labels for all modern Gigabyte motherboards starting with the intel 200 series and AMD 300 series boards.
-You can find the installer in "Sensors configs/configs/Gigabyte". You can also manually copy over the configs if you desire.
+You can find the installer in "Sensors configs/Gigabyte". You can also manually copy over the configs if you desire.
 Note that for SkylakeX and KabylakeX you need to tell the installer which one is in your board, as the voltage mappings vary
 based on the processor architecture. See the installer README for details.
 
