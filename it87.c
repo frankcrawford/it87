@@ -4870,6 +4870,8 @@ static int get_temp_type(struct it87_data *data, int index)
 		case it8686:
 		case it8688:
 		case it8689:
+		case it8696:
+		case it8698:
 			if (src1 < 9)
 				type = temp_types_8686[index][src1];
 			break;
@@ -6005,6 +6007,34 @@ static ssize_t show_alarm(struct device *dev, struct device_attribute *attr,
 	return sprintf(buf, "%u\n", (data->alarms >> bitnr) & 1);
 }
 
+/*
+ * The third alarm register only covers temperatures 1 to 5 on the IT8686E and
+ * later. The sixth one is reported in the first register, next to the fans.
+ */
+static ssize_t show_temp6_alarm(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct it87_data *data = it87_update_device(dev);
+	int bitnr = to_sensor_dev_attr(attr)->index;
+
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+
+	switch (data->type) {
+	case it8686:
+	case it8688:
+	case it8689:
+	case it8696:
+	case it8698:
+		bitnr = 5;
+		break;
+	default:
+		break;
+	}
+
+	return sprintf(buf, "%u\n", (data->alarms >> bitnr) & 1);
+}
+
 static ssize_t clear_intrusion(struct device *dev,
 			       struct device_attribute *attr, const char *buf,
 			       size_t count)
@@ -6048,7 +6078,7 @@ static SENSOR_DEVICE_ATTR(temp2_alarm, S_IRUGO, show_alarm, NULL, 17);
 static SENSOR_DEVICE_ATTR(temp3_alarm, S_IRUGO, show_alarm, NULL, 18);
 static SENSOR_DEVICE_ATTR(temp4_alarm, S_IRUGO, show_alarm, NULL, 19);
 static SENSOR_DEVICE_ATTR(temp5_alarm, S_IRUGO, show_alarm, NULL, 20);
-static SENSOR_DEVICE_ATTR(temp6_alarm, S_IRUGO, show_alarm, NULL, 21);
+static SENSOR_DEVICE_ATTR(temp6_alarm, S_IRUGO, show_temp6_alarm, NULL, 21);
 static SENSOR_DEVICE_ATTR(intrusion0_alarm, S_IRUGO | S_IWUSR,
 			  show_alarm, clear_intrusion, 4);
 
