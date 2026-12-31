@@ -201,6 +201,27 @@ CHANGELOG:
 SUPPORT NOTE - Dec 2026
 ============
 
+Fixes several issues with manual PWM control and returning control of a fan
+to the firmware. This applies to the conventional PWM controllers as well
+as the H2RAM G1, G2 and G3 controllers and IT57xx extension channels.
+
+The original fan configuration is saved when taking control of a fan and
+restored when returning it to automatic mode, unloading the driver, or
+suspending the system. Manual and full speed overrides are reapplied on
+resume where possible. This is handled on a per fan basis so that returning
+one fan to automatic control doesn't affect the other fans.
+
+Fixes issues with the temperature source and fan-off temperature preventing
+manual PWM control on certain H2RAM controllers. Where supported, subsequent
+changes in manual PWM only need to update the duty rather than reprogram
+the entire fan curve. This also fixes the Start PWM restoration issue on
+the IT8688E revision 0/1.
+
+Hardware testing of the PWM changes has been done on the IT8686E, IT8688E
+revision 1, IT8696E, G2 V00.01/V00.04, IT87952E G3 and IT57xx V1.
+The remaining implementations have been covered by software regression
+testing but still need testing on hardware.
+
 Adds ACPI Global Lock synchronization for indexed HWM I/O on Gigabyte
 motherboards, including the indexed I/O portion of hybrid H2RAM backends.
 The lock is held across the HWM transaction rather than individual port
@@ -232,11 +253,62 @@ accesses use the same ACPI locks. Non-cooperating AML and SMM accesses
 are not synchronized. MMIO-only HWM resource handling and kernel I/O
 resource reservations are unchanged.
 
+Adds recovery for the IT8883 eSPI to LPC bridge on the secondary
+Super I/O interface (0x4e/0x4f). If the bridge itself is detected, the
+driver attempts to put it back into transparent mode so that the
+secondary Super I/O chip can be accessed.
+
+The number of additional IT57xx fan channels is now limited to the
+Gigabyte SIV fan count minus the eight channels on the main controllers.
+This prevents the driver from reporting extra fan headers that don't
+exist on the motherboard.
+
+Adds support for 10-bit voltage readings on the IT8689E, IT8696E and
+IT8698E. This improves the ADC resolution from 12mV to 3mV for in0
+through in6 and in8, prior to any scaling. Note that in7 and the
+voltage limit registers still use the existing 8-bit resolution.
+
+Fixes several incorrect sensor readings:
+ * Hides in9 (AVCC3) on the IT8696E and IT8698E when monitoring of
+   this voltage is disabled.
+ * Hides the unused in6 voltage input on the IT8790E, IT8792E and IT87952E.
+ * Fixes the interpretation of maximum temperature limits above 127C
+   on the IT8686E, IT8688E, IT8689E, IT8696E and IT8698E.
+ * Fixes the temp6_alarm mapping on the same five chips.
+ * Adds temperature sensor type reporting to the IT8696E and IT8698E.
+
+Updates the Gigabyte sensors.d configs to correct various voltage,
+temperature and fan header labels and mappings. Adds missing motherboard
+names and additional SIV configurations.
+
+Adds optional sensors configs for 57 ASUS motherboards with the IT8655E
+or IT8665E. These can be found in "Sensors configs/ASUS". See the README
+there for the appropriate config for your motherboard. Also corrects
+the +5V and +12V mappings in the existing PRIME B450-PLUS config.
+
+Updates the driver with recent changes from the mainline kernel,
+including fixes for limit value conversion, temperature sensor type
+access and automatic fan control attributes for pwm4 through pwm6.
+Also updates the cached sensor timestamp to use 64-bit jiffies and
+adds compatibility handling for the newer memory allocation API.
+
+Fixes building the driver with kernels prior to 6.12 by removing the
+use of a function not exported to modules on older kernels.
+
+
 SUPPORT NOTE - Nov 2026
 ============
 
 Fixes several issues with certain Intel MMIO bridges. Most newer boards won't see any functional changes.
 These fixes mostly affect boards in the 200 to 400 series intel chipsets.
+
+Fixes the class_create API compatibility issue on kernels prior to 6.4.
+
+SUPPORT NOTE - Oct 2026
+============
+
+Fixes MMIO bridge handling on Intel and AMD platforms. The bridge is
+only engaged where required by the Super I/O controller configuration.
 
 SUPPORT NOTE - Sep 2026
 ============
@@ -251,6 +323,10 @@ Adds full labels for all modern Gigabyte motherboards starting with the intel 20
 You can find the installer in "Sensors configs/Gigabyte". You can also manually copy over the configs if you desire.
 Note that for SkylakeX and KabylakeX you need to tell the installer which one is in your board, as the voltage mappings vary
 based on the processor architecture. See the installer README for details.
+
+Fixes the installer source directory and several sensor mappings where
+entries were incorrectly split between Super I/O chips. Unused sensors
+are now ignored in the configs.
 
 SUPPORT NOTE - Aug 2026
 ============
