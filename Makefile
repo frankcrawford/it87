@@ -79,6 +79,15 @@ all: modules
 IT87_CFLAGS=-DIT87_DRIVER_VERSION='\"$(DRIVER_VERSION)\"'
 ccflags-y += -DIT87_DRIVER_VERSION=\"$(DRIVER_VERSION)\"
 
+# An API can be declared in the headers but not exported by the target
+# kernel (e.g. CONFIG_TRIM_UNUSED_KSYMS). Detect optional ACPI exports
+# in the kernel build's symbol table, not using release numbers.
+ifneq ($(KERNELRELEASE),)
+ccflags-y += $(shell awk '$$2 == "acpi_check_address_range" { print "-DIT87_HAVE_ACPI_CHECK_ADDRESS_RANGE" } \
+                         $$2 == "acpi_resources_are_enforced" { print "-DIT87_HAVE_ACPI_RESOURCES_ARE_ENFORCED" }' \
+                         "$(objtree)/Module.symvers" 2>/dev/null)
+endif
+
 modules:
 	@$(MAKE) EXTRA_CFLAGS="$(IT87_CFLAGS)" -C $(KERNEL_BUILD) M=$(CURDIR) $@
 

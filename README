@@ -133,6 +133,13 @@ Module Parameters
   remain subject to normal ACPI resource enforcement unless this option
   is set.
 
+  On kernels that do not export acpi_check_address_range, automatic
+  exceptions requiring an exact ACPI overlap count are unavailable.
+  An unused Super I/O configuration pair can still be identified with
+  strict ACPI resource enforcement if that API is exported. Otherwise
+  unverified configuration pairs without firmware mutexes are refused
+  unless explicitly overridden.
+
   Only use the manual override if necessary. Ignoring resource conflicts
   without synchronization can cause race conditions.
 
@@ -141,6 +148,9 @@ Module Parameters
   Controls MMIO feature. This is necessary for fan control with newer Gigabyte motherboards.
   In general, this should be left enabled unless there is a specific case of this causing
   system instability or compatibility issues.
+  Bridge-backed MMIO and H2RAM require CONFIG_PCI. Without PCI support,
+  these backends are not selected; native MMIO and supported direct
+  H2RAM or ECIO access remain available under their usual conditions.
 
 Device Support
 --------------
