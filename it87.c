@@ -1385,7 +1385,7 @@ struct it87_sio_data {
  * The structure is dynamically allocated.
  */
 struct it87_data {
-	const struct attribute_group *groups[8];
+	const struct attribute_group *groups[9];
 	enum chips type;
 	u64 features;
 	u8 revision;
@@ -1406,6 +1406,7 @@ struct it87_data {
 
 	/* IT879x H2RAM SmartFan state. */
 	enum it87_h2ram_smartfan_gen h2ram_sf_gen;
+	int g1_smartfan;	/* Cached G1 SmartFan enable byte */
 	u8 h2ram_smartfan_orig;
 	u8 h2ram_g2_minor;
 	bool h2ram_smartfan_orig_valid;
@@ -4375,10 +4376,10 @@ static void it87_update_pwm_ctrl(struct it87_data *data, int nr)
 		 * While software owns a G2/G3/IT57xx channel, the authoritative
 		 * manual duty is the Start PWM byte in the flattened vector.
 		 *
-		 * Base G2/G3 channels also have live PWM feedback in automatic
-		 * mode. IT57xx extension channels do not have a live PWM
-		 * readback register, so leave pwm_duty untouched there; show_pwm()
-		 * reports -ENODATA while the channel is firmware-controlled.
+		 * Read the duty feedback register for base G2/G3 channels in
+		 * automatic mode. For IT57xx extensions leave pwm_duty unchanged;
+		 * show_pwm() returns -ENODATA while the channel is
+		 * firmware-controlled.
 		 *
 		 * Read the value back from hardware rather than merely returning
 		 * the cached requested duty.
@@ -4604,6 +4605,8 @@ static struct it87_data *it87_update_device(struct device *dev)
 
 		data->fan_main_ctrl = data->read(data, IT87_REG_FAN_MAIN_CTRL);
 		data->fan_ctl = data->read(data, IT87_REG_FAN_CTL);
+		if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1)
+			data->g1_smartfan = data->read(data, IT87_SMARTFAN_ENABLE);
 		for (i = 0; i < NUM_PWM; i++) {
 			if (!(data->has_pwm & BIT(i)))
 				continue;
@@ -5038,6 +5041,15 @@ static int pwm_mode(const struct it87_data *data, int nr)
 	if (data->pwm_override_mask & BIT(nr))
 		return data->pwm_override_mode[nr];
 
+	/* G1 firmware can drive the EC in manual mode under SmartFan. */
+	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G1 &&
+	    nr < IT87_H2RAM_BASE_FANS) {
+		if (data->g1_smartfan < 0)
+			return data->g1_smartfan;
+		if (data->g1_smartfan & BIT(0))
+			return 2;
+	}
+
 	if (has_fanctl_onoff(data) && nr < 3 &&
 	    !(data->fan_main_ctrl & BIT(nr)))
 		return 0;			/* Full speed */
@@ -5095,11 +5107,16 @@ static ssize_t show_pwm_enable(struct device *dev,
 	struct sensor_device_attribute *sensor_attr = to_sensor_dev_attr(attr);
 	struct it87_data *data = it87_update_device(dev);
 	int nr = sensor_attr->index;
+	int mode;
 
 	if (IS_ERR(data))
 		return PTR_ERR(data);
 
-	return sprintf(buf, "%d\n", pwm_mode(data, nr));
+	mode = pwm_mode(data, nr);
+	if (mode < 0)
+		return mode;
+
+	return sprintf(buf, "%d\n", mode);
 }
 
 static ssize_t show_pwm(struct device *dev, struct device_attribute *attr,
@@ -5108,17 +5125,29 @@ static ssize_t show_pwm(struct device *dev, struct device_attribute *attr,
 	struct sensor_device_attribute *sensor_attr = to_sensor_dev_attr(attr);
 	struct it87_data *data = it87_update_device(dev);
 	int nr = sensor_attr->index;
+	int mode;
 
 	if (IS_ERR(data))
 		return PTR_ERR(data);
 
+	mode = pwm_mode(data, nr);
+	if (mode < 0)
+		return mode;
+
+	/* Full speed is a logical override, regardless of the duty register. */
+	if (mode == 0)
+		return sprintf(buf, "%d\n", 255);
+
 	/*
-	 * IT57xx has no live PWM feedback register. The programmed Start PWM
-	 * byte is authoritative only while software owns the flattened vector;
-	 * in firmware/automatic mode the instantaneous duty is unavailable.
+	 * Return live duty feedback in automatic mode for base G2/G3
+	 * channels only. Other controllers return -ENODATA in automatic
+	 * mode. IT57xx extensions report Start PWM in manual mode only
+	 * while software owns the flattened curve.
 	 */
+	if (mode == 2 && !it87_uses_h2ram_vectors(data, nr))
+		return -ENODATA;
 	if (it87_is_it57xx_channel(data, nr) &&
-	    !(data->pwm_override_mask & BIT(nr)))
+	    (mode == 2 || !(data->pwm_override_mask & BIT(nr))))
 		return -ENODATA;
 
 	return sprintf(buf, "%d\n", it87_uses_h2ram_vectors(data, nr) ?
@@ -5317,7 +5346,7 @@ static ssize_t set_pwm_enable(struct device *dev, struct device_attribute *attr,
 			} else if (!(data->pwm_override_mask & BIT(nr))) {
 				int duty;
 
-				/* Extensions have no instantaneous duty feedback. */
+				/* Use Start PWM when entering manual mode on IT57xx. */
 				if (it87_is_it57xx_channel(data, nr))
 					duty = data->read(data,
 						it87_h2ram_vector_base(data, nr) + 4);
@@ -6693,6 +6722,683 @@ static const struct attribute_group it87_group_fan = {
 	.is_visible = it87_fan_is_visible,
 };
 
+/*
+ * Automatic curve engines. Register fields are expressed in the same units
+ * independently of transport: temperature in mC, PWM in counts, slope in Q3.
+ * Do not infer a vector layout from the number of PWM outputs.
+ */
+enum it87_curve_engine {
+	CURVE_NONE, CURVE_NATIVE_ADD, CURVE_NATIVE_COORD, CURVE_G2, CURVE_G3,
+};
+
+enum it87_curve_attr {
+	CURVE_SOURCE, CURVE_OFF, CURVE_START_TEMP, CURVE_FULL,
+	CURVE_START_PWM, CURVE_SLOPE, CURVE_HYST, CURVE_OFF_HYST,
+	CURVE_VECTOR_FULL, CURVE_EXTRA,
+};
+
+enum it87_vector_attr {
+	VECTOR_TEMP, VECTOR_SLOPE, VECTOR_NEGATIVE, VECTOR_ENABLE,
+	VECTOR_SOURCE, VECTOR_HYST, VECTOR_PWM, VECTOR_FIELDS,
+};
+
+struct it87_curve_part {
+	u16 reg;
+	u8 mask;
+	u8 shift;	/* Shift within register */
+	u8 pos;		/* Shift within the logical value */
+};
+
+struct it87_curve_field {
+	struct it87_curve_part part[2];
+	u8 count;
+	u16 max;
+};
+
+/* Native additive engines are distinct from the coordinate engines. */
+static bool it87_native_additive(enum chips type, u8 revision)
+{
+	return type == it8686 || (type == it8688 && revision < 2);
+}
+
+static enum it87_curve_engine it87_curve_engine(const struct it87_data *data,
+					       int nr)
+{
+	if (!(data->has_pwm & BIT(nr)))
+		return CURVE_NONE;
+	if (it87_uses_h2ram_vectors(data, nr))
+		return data->h2ram_sf_gen == IT87_H2RAM_SF_G2 ?
+		       CURVE_G2 : CURVE_G3;
+	if (nr >= ARRAY_SIZE(IT87_REG_PWM) ||
+	    data->h2ram_sf_gen != IT87_H2RAM_SF_NONE ||
+	    !gigabyte_platform_valid())
+		return CURVE_NONE;
+
+	/* All populated native additive channels share the bank-2 layout. */
+	if (it87_native_additive(data->type, data->revision))
+		return CURVE_NATIVE_ADD;
+
+	switch (data->type) {
+	case it8688:
+	case it8689:
+	case it8696:
+	case it8698:
+		return CURVE_NATIVE_COORD;
+	default:
+		return CURVE_NONE;
+	}
+}
+
+static void it87_curve_part(struct it87_curve_field *f, u16 reg, u8 mask,
+			    u8 shift, u8 pos)
+{
+	f->part[f->count++] = (struct it87_curve_part) {
+		.reg = reg, .mask = mask, .shift = shift, .pos = pos,
+	};
+	f->max |= (mask >> shift) << pos;
+}
+
+/* Returns -EOPNOTSUPP for fields the detected engine does not implement. */
+static int it87_curve_field(const struct it87_data *data, int nr, int attr,
+			    struct it87_curve_field *f)
+{
+	enum it87_curve_engine engine = it87_curve_engine(data, nr);
+	bool h2 = engine == CURVE_G2 || engine == CURVE_G3;
+	bool coord = engine == CURVE_NATIVE_COORD || engine == CURVE_G3;
+	u16 a, b, d, reg;
+	int i, k, shift;
+
+	memset(f, 0, sizeof(*f));
+	if (engine == CURVE_NONE)
+		return -EOPNOTSUPP;
+
+	a = h2 ? it87_h2ram_vector_base(data, nr) : IT87_REG_AUTO_BASE[nr];
+	b = 0x210 + 0x10 * nr;
+	d = 0x310 + 0x10 * nr;
+
+	switch (attr) {
+	case CURVE_SOURCE:
+		if (h2)
+			it87_curve_part(f, a, 0x0f, 0, 0);
+		else
+			it87_curve_part(f, data->REG_PWM[nr], 0x38, 3, 0);
+		break;
+	case CURVE_OFF:
+	case CURVE_START_TEMP:
+	case CURVE_FULL:
+	case CURVE_START_PWM:
+		it87_curve_part(f, a + attr - CURVE_OFF + h2, 0xff, 0, 0);
+		break;
+	case CURVE_SLOPE:
+		if (engine == CURVE_NATIVE_COORD) {
+			it87_curve_part(f, a + 4, 0xff, 0, 3);
+			it87_curve_part(f, b + 0xc, 0x70, 4, 0);
+		} else if (engine == CURVE_G3) {
+			it87_curve_part(f, a + 5, 0xff, 0, 0);
+			it87_curve_part(f, a + 6, 0x07, 0, 8);
+		} else {
+			it87_curve_part(f, a + 4 + h2, 0x7f, 0, 0);
+		}
+		break;
+	case CURVE_OFF_HYST:
+		if (h2)
+			return -EOPNOTSUPP;
+		fallthrough;
+	case CURVE_HYST:
+		it87_curve_part(f, h2 ? a : a + 5,
+				h2 ? 0xf0 : 0x1f, h2 ? 4 : 0, 0);
+		break;
+	case CURVE_VECTOR_FULL:
+		if (engine != CURVE_NATIVE_ADD)
+			return -EOPNOTSUPP;
+		it87_curve_part(f, b + 0xc, 0xff, 0, 0);
+		break;
+	default:
+		i = (attr - CURVE_EXTRA) / VECTOR_FIELDS;
+		k = (attr - CURVE_EXTRA) % VECTOR_FIELDS;
+		if (attr < CURVE_EXTRA || i >= (coord ? 9 : 3))
+			return -EOPNOTSUPP;
+
+		if (engine == CURVE_NATIVE_ADD) {
+			reg = b + 4 * i;
+			switch (k) {
+			case VECTOR_TEMP:
+				it87_curve_part(f, reg, 0xff, 0, 0);
+				break;
+			case VECTOR_SLOPE:
+				it87_curve_part(f, reg + 1, 0x7f, 0, 0);
+				break;
+			case VECTOR_NEGATIVE:
+				it87_curve_part(f, reg + 3, 0x80, 7, 0);
+				break;
+			case VECTOR_ENABLE:
+				it87_curve_part(f, reg + 1, 0x80, 7, 0);
+				break;
+			case VECTOR_SOURCE:
+				it87_curve_part(f, reg + 2, 0xe0, 5, 0);
+				break;
+			case VECTOR_HYST:
+				it87_curve_part(f, reg + 2, 0x1f, 0, 0);
+				break;
+			}
+		} else if (engine == CURVE_NATIVE_COORD) {
+			if (i < 3) {
+				reg = b + 4 * i;
+				switch (k) {
+				case VECTOR_TEMP:
+					it87_curve_part(f, reg, 0xff, 0, 0);
+					break;
+				case VECTOR_SLOPE:
+					it87_curve_part(f, reg + 1, 0xff, 0, 3);
+					it87_curve_part(f, reg + 2, 0x07, 0, 0);
+					break;
+				case VECTOR_NEGATIVE:
+					it87_curve_part(f, reg + 2, 0x08, 3, 0);
+					break;
+				case VECTOR_ENABLE:
+					it87_curve_part(f, reg + 2, 0x80, 7, 0);
+					break;
+				case VECTOR_PWM:
+					it87_curve_part(f, reg + 3, 0xff, 0, 0);
+					break;
+				}
+			} else {
+				i -= 3;
+				reg = d + 0xd + i / 2;
+				shift = 4 * (i % 2);
+				switch (k) {
+				case VECTOR_TEMP:
+					it87_curve_part(f, d + 2 * i, 0xff, 0, 0);
+					break;
+				case VECTOR_SLOPE:
+					it87_curve_part(f, d + 2 * i + 1, 0xff, 0, 3);
+					it87_curve_part(f, reg, 0x07 << shift, shift, 0);
+					break;
+				case VECTOR_NEGATIVE:
+					it87_curve_part(f, reg, BIT(shift + 3), shift + 3, 0);
+					break;
+				case VECTOR_ENABLE:
+					it87_curve_part(f, d + 0xc, BIT(i), i, 0);
+					break;
+				case VECTOR_PWM:
+					it87_curve_part(f, 0x370 + 0x10 * (nr / 2) +
+							6 * (nr % 2) + i, 0xff, 0, 0);
+					break;
+				}
+			}
+		} else if (engine == CURVE_G2) {
+			reg = a + 6 + 2 * i;
+			switch (k) {
+			case VECTOR_TEMP:
+				it87_curve_part(f, reg, 0xff, 0, 0);
+				break;
+			case VECTOR_SLOPE:
+				it87_curve_part(f, reg + 1, 0x7f, 0, 0);
+				break;
+			case VECTOR_NEGATIVE:
+				it87_curve_part(f, reg + 1, 0x80, 7, 0);
+				break;
+			}
+		} else {
+			reg = a + 7 + 4 * i;
+			switch (k) {
+			case VECTOR_TEMP:
+				it87_curve_part(f, reg, 0xff, 0, 0);
+				break;
+			case VECTOR_PWM:
+				it87_curve_part(f, reg + 1, 0xff, 0, 0);
+				break;
+			case VECTOR_SLOPE:
+				it87_curve_part(f, reg + 2, 0xff, 0, 0);
+				it87_curve_part(f, reg + 3, 0x07, 0, 8);
+				break;
+			case VECTOR_NEGATIVE:
+				it87_curve_part(f, reg + 3, 0x08, 3, 0);
+				break;
+			}
+		}
+	}
+	return f->count ? 0 : -EOPNOTSUPP;
+}
+
+/*
+ * The older transport wrappers return zero on a failed ECIO/bridge read.
+ * For curve transactions distinguish a transport failure from actual zero.
+ * Keep the existing lock ordering (update_lock, then backend lock).
+ */
+static int it87_curve_read(struct it87_data *data, u16 reg)
+{
+	int ret, slot;
+	u8 value;
+
+	if (data->read == it87_ecio_read && reg >= H2RAM_LOW_BOUND &&
+	    reg <= H2RAM_HI_BOUND && data->ecio_h2ram) {
+		mutex_lock(&it87_ecio_lock);
+		ret = it87_ecio_read_once(reg, &value);
+		mutex_unlock(&it87_ecio_lock);
+		return ret ? ret : value;
+	}
+	if (data->read == it87_bridge_read ||
+	    (data->read == it87_h2ram_read && reg >= H2RAM_LOW_BOUND &&
+	     reg <= H2RAM_HI_BOUND && !has_h2ram_direct(data))) {
+		slot = data->sioaddr == REG_4E ? 1 : 0;
+		mutex_lock(&mmio_lock);
+		ret = it87_h2_global_use_slot(slot);
+		if (!ret)
+			ret = it87_mmio_read(data, reg);
+		mutex_unlock(&mmio_lock);
+		return ret;
+	}
+	return data->read(data, reg);
+}
+
+static int it87_curve_write(struct it87_data *data, u16 reg, u8 value)
+{
+	int ret;
+
+	ret = it87_curve_read(data, reg);
+	if (ret < 0 || ret == value)
+		return ret < 0 ? ret : 0;
+	if (data->write == it87_ecio_write && reg >= H2RAM_LOW_BOUND &&
+	    reg <= H2RAM_HI_BOUND && data->ecio_h2ram) {
+		mutex_lock(&it87_ecio_lock);
+		ret = it87_ecio_write_once(reg, value);
+		mutex_unlock(&it87_ecio_lock);
+		if (ret)
+			return ret;
+	} else {
+		data->write(data, reg, value);
+	}
+	ret = it87_curve_read(data, reg);
+	return ret < 0 ? ret : ret == value ? 0 : -EIO;
+}
+
+/* Report the saved automatic configuration, not a temporary flattened curve. */
+static int it87_curve_read_auto(struct it87_data *data, int nr, u16 reg)
+{
+	int i;
+
+	if (it87_uses_h2ram_vectors(data, nr)) {
+		if (data->h2ram_vector_saved[nr])
+			return data->h2ram_curve_saved[nr][reg -
+					it87_h2ram_vector_base(data, nr)];
+	} else {
+		if (data->pwm_state_saved[nr]) {
+			if (reg == data->REG_PWM[nr])
+				return data->pwm_ctrl_saved[nr];
+			if (reg == IT87_REG_PWM_DUTY[nr])
+				return data->pwm_duty_saved[nr];
+		}
+		if (data->extvec_enable_saved[nr]) {
+			for (i = 0; i < 3; i++)
+				if (reg == IT87_EXTVEC_B2_ENABLE(nr, i))
+					return data->extvec_saved[nr][i];
+			if (reg == IT87_EXTVEC_B3_ENABLE(nr))
+				return data->extvec_saved[nr][3];
+		}
+	}
+	return it87_curve_read(data, reg);
+}
+
+static bool it87_curve_temperature(int attr)
+{
+	return attr == CURVE_OFF || attr == CURVE_START_TEMP ||
+	       attr == CURVE_FULL || attr == CURVE_VECTOR_FULL ||
+	       attr == CURVE_OFF_HYST ||
+	       (attr >= CURVE_EXTRA &&
+		(attr - CURVE_EXTRA) % VECTOR_FIELDS == VECTOR_TEMP);
+}
+
+static bool it87_curve_source(int attr)
+{
+	return attr == CURVE_SOURCE || (attr >= CURVE_EXTRA &&
+		(attr - CURVE_EXTRA) % VECTOR_FIELDS == VECTOR_SOURCE);
+}
+
+static int it87_curve_read_field(struct it87_data *data, int nr,
+				 const struct it87_curve_field *f)
+{
+	int i, ret, value = 0;
+
+	for (i = 0; i < f->count; i++) {
+		const struct it87_curve_part *p = &f->part[i];
+
+		ret = it87_curve_read_auto(data, nr, p->reg);
+		if (ret < 0)
+			return ret;
+		value |= ((ret & p->mask) >> p->shift) << p->pos;
+	}
+	return value;
+}
+
+/* Only real physical sources may be selected until injection has a watchdog. */
+static int it87_curve_check_source(struct it87_data *data, int nr, int attr,
+				   long value)
+{
+	int temp;
+
+	if (it87_uses_h2ram_vectors(data, nr)) {
+		if (value < 1 || value > 9)
+			return -EINVAL;
+		temp = it87_curve_read(data, 0x902 + value - 1);
+		if (temp < 0)
+			return temp;
+		if (temp >= 127)
+			return -ENODATA;
+	} else {
+		if (value < 1 || value > (attr == CURVE_SOURCE ?
+					   data->pwm_num_temp_map : 6))
+			return -EINVAL;
+		if (value <= NUM_TEMP && !(data->has_temp & BIT(value - 1)))
+			return -ENODATA;
+	}
+	return 0;
+}
+
+/*
+ * Native additive threshold edits require toggling the affected vector.
+ * Hold the channel at full manual duty first, including during rollback;
+ * the third vector's full-speed comparator disappears when it is disabled.
+ * All registers here are unique to the current channel.
+ */
+static int it87_curve_edit_threshold(struct it87_data *data, int nr,
+				     u16 reg, u8 old, u8 value, u8 enabled)
+{
+	u16 ctrl_reg = data->REG_PWM[nr], duty_reg = IT87_REG_PWM_DUTY[nr];
+	int ctrl, duty, err, rollback = 0;
+
+	ctrl = it87_curve_read(data, ctrl_reg);
+	if (ctrl < 0)
+		return ctrl;
+	duty = it87_curve_read(data, duty_reg);
+	if (duty < 0)
+		return duty;
+	err = it87_curve_write(data, duty_reg, 255);
+	if (!err)
+		err = it87_curve_write(data, ctrl_reg, ctrl & ~BIT(7));
+	if (err)
+		goto restore_mode;
+	err = it87_curve_write(data, reg + 1, enabled & ~BIT(7));
+	if (!err)
+		err = it87_curve_write(data, reg, value);
+	if (!err)
+		err = it87_curve_write(data, reg + 1, enabled);
+	if (err) {
+		/* Restore the original threshold before re-enabling the vector. */
+		rollback |= it87_curve_write(data, reg + 1, enabled & ~BIT(7));
+		rollback |= it87_curve_write(data, reg, old);
+		rollback |= it87_curve_write(data, reg + 1, enabled);
+	}
+restore_mode:
+	if (!rollback) {
+		/* Re-enter automatic with a full anchor, then restore Start PWM. */
+		rollback = it87_curve_write(data, ctrl_reg, ctrl);
+		if (!rollback)
+			rollback = it87_curve_write(data, duty_reg, duty);
+	}
+	if (rollback) {
+		/* Best effort only; a failed transport cannot guarantee cooling. */
+		it87_curve_write(data, duty_reg, 255);
+		it87_curve_write(data, ctrl_reg, ctrl & ~BIT(7));
+		pr_err("PWM%d vector edit recovery failed; verify cooling\n", nr + 1);
+		return -EIO;
+	}
+	return err;
+}
+
+/* Read all affected bytes before touching hardware; restore on any failure. */
+static int it87_curve_write_field(struct it87_data *data, int nr, int attr,
+				  const struct it87_curve_field *f, int value)
+{
+	u8 before[2], after[2];
+	int i, ret, err, rollback = 0;
+
+	for (i = 0; i < f->count; i++) {
+		const struct it87_curve_part *p = &f->part[i];
+
+		ret = it87_curve_read(data, p->reg);
+		if (ret < 0)
+			return ret;
+		before[i] = ret;
+		after[i] = (ret & ~p->mask) |
+			   (((value >> p->pos) << p->shift) & p->mask);
+	}
+
+	if (f->count == 1 && before[0] == after[0])
+		return 0;
+	if (it87_curve_engine(data, nr) == CURVE_NATIVE_ADD &&
+	    attr >= CURVE_EXTRA &&
+	    (attr - CURVE_EXTRA) % VECTOR_FIELDS == VECTOR_TEMP) {
+		ret = it87_curve_read(data, f->part[0].reg + 1);
+		if (ret < 0)
+			return ret;
+		if (ret & BIT(7))
+			return it87_curve_edit_threshold(data, nr, f->part[0].reg,
+							 before[0], after[0], ret);
+	}
+
+	for (i = 0; i < f->count; i++) {
+		err = it87_curve_write(data, f->part[i].reg, after[i]);
+		if (err)
+			goto restore;
+	}
+	return 0;
+
+restore:
+	for (; i >= 0; i--)
+		rollback |= it87_curve_write(data, f->part[i].reg, before[i]);
+	if (rollback) {
+		pr_err("PWM%d vector field rollback failed; verify cooling\n", nr + 1);
+		return -EIO;
+	}
+	return err;
+}
+
+static ssize_t show_curve(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+	struct it87_data *data = dev_get_drvdata(dev);
+	struct it87_curve_field f;
+	int err, value, off;
+
+	err = it87_curve_field(data, sa->nr, sa->index, &f);
+	if (err)
+		return err;
+	err = it87_lock(data);
+	if (err)
+		return err;
+	value = it87_curve_read_field(data, sa->nr, &f);
+	if (value < 0)
+		goto unlock;
+	if (sa->index == CURVE_OFF_HYST) {
+		off = it87_curve_read_auto(data, sa->nr, IT87_REG_AUTO_BASE[sa->nr]);
+		if (off < 0) {
+			value = off;
+			goto unlock;
+		}
+		/* Like the existing ABI, the absolute boundary may be negative. */
+		off = (s8)off - value;
+		it87_unlock(data);
+		return sprintf(buf, "%d\n", off * 1000);
+	}
+	it87_unlock(data);
+	if (it87_curve_temperature(sa->index)) {
+		/* The legacy native main trip-point ABI is signed. Extra
+		 * thresholds and H2RAM thresholds are raw unsigned degrees.
+		 */
+		if (!it87_uses_h2ram_vectors(data, sa->nr) &&
+		    sa->index >= CURVE_OFF && sa->index <= CURVE_FULL)
+			value = (s8)value;
+		value *= 1000;
+	} else if (it87_curve_source(sa->index))
+		value++;
+	return sprintf(buf, "%d\n", value);
+
+unlock:
+	it87_unlock(data);
+	return value;
+}
+
+static ssize_t set_curve(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct sensor_device_attribute_2 *sa = to_sensor_dev_attr_2(attr);
+	struct it87_data *data = dev_get_drvdata(dev);
+	struct it87_curve_field f;
+	int err, nr = sa->nr, index = sa->index, ctrl, off;
+	long value;
+
+	err = kstrtol(buf, 10, &value);
+	if (err)
+		return err;
+	err = it87_curve_field(data, nr, index, &f);
+	if (err)
+		return err;
+
+	if (it87_curve_temperature(index)) {
+		/*
+		 * Retain signed native main trip points. The extra and H2RAM
+		 * thresholds are only qualified over nonnegative temperatures.
+		 */
+		if (value < ((!it87_uses_h2ram_vectors(data, nr) &&
+			      (index <= CURVE_FULL || index == CURVE_OFF_HYST)) ?
+			     -128000 : 0) || value > 127000)
+			return -EINVAL;
+		value = TEMP_TO_REG(value);
+	} else if (!it87_curve_source(index) && (value < 0 || value > f.max)) {
+		return -EINVAL;
+	}
+
+	err = it87_lock(data);
+	if (err)
+		return err;
+	if (data->suspend_defaults_restored ||
+	    (data->pwm_override_mask & BIT(nr)) ||
+	    data->pwm_state_saved[nr] || data->h2ram_vector_saved[nr] ||
+	    data->extvec_enable_saved[nr]) {
+		err = -EBUSY;
+		goto unlock;
+	}
+
+	if (it87_uses_h2ram_vectors(data, nr)) {
+		ctrl = it87_curve_read(data, IT87_SMARTFAN_ENABLE);
+	} else {
+		ctrl = it87_curve_read(data, data->REG_PWM[nr]);
+	}
+	if (ctrl < 0) {
+		err = ctrl;
+		goto unlock;
+	}
+	if (it87_uses_h2ram_vectors(data, nr) ?
+	    (!(ctrl & BIT(0)) || data->h2ram_pwm_mode[nr] != 2) :
+	    !(ctrl & BIT(7))) {
+		err = -EBUSY;
+		goto unlock;
+	}
+
+	if (!it87_uses_h2ram_vectors(data, nr) &&
+	    it87_has_shared_fan_ctl(data, nr)) {
+		ctrl = it87_curve_read(data, IT87_REG_FAN_MAIN_CTRL);
+		if (ctrl < 0 || !(ctrl & BIT(nr))) {
+			err = ctrl < 0 ? ctrl : -EBUSY;
+			goto unlock;
+		}
+	}
+
+	if (it87_curve_source(index)) {
+		err = it87_curve_check_source(data, nr, index, value);
+		if (err)
+			goto unlock;
+		value--;
+	} else if (index == CURVE_OFF_HYST) {
+		off = it87_curve_read(data, IT87_REG_AUTO_BASE[nr]);
+		if (off < 0) {
+			err = off;
+			goto unlock;
+		}
+		value = clamp_val((s8)off - value, 0, 31);
+	} else if (it87_curve_temperature(index)) {
+		value = (u8)value;
+	}
+
+	err = it87_curve_write_field(data, nr, index, &f, value);
+	data->valid = false;
+unlock:
+	it87_unlock(data);
+	return err ? err : count;
+}
+
+/* Attribute names match the existing auto-curve ABI and PR #163. */
+#define CURVE_ATTR(n, name, field) \
+	static struct sensor_device_attribute_2 curve_pwm##n##_##name = { \
+		.dev_attr = __ATTR(pwm##n##_##name, 0644, show_curve, set_curve), \
+		.nr = (n) - 1, .index = (field), \
+	};
+#define CURVE_PTR(n, name, field) &curve_pwm##n##_##name.dev_attr.attr,
+#define CURVE_VECTOR(F, n, v) \
+	F(n, auto_vector##v##_temp, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_TEMP) \
+	F(n, auto_vector##v##_slope, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_SLOPE) \
+	F(n, auto_vector##v##_slope_negative, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_NEGATIVE) \
+	F(n, auto_vector##v##_enable, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_ENABLE) \
+	F(n, auto_vector##v##_channels_temp, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_SOURCE) \
+	F(n, auto_vector##v##_hyst_raw, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_HYST) \
+	F(n, auto_vector##v##_pwm, CURVE_EXTRA + ((v) - 1) * VECTOR_FIELDS + VECTOR_PWM)
+#define CURVE_CHANNEL(F, n) \
+	F(n, auto_channels_temp, CURVE_SOURCE) \
+	F(n, auto_point1_temp, CURVE_OFF) \
+	F(n, auto_point2_temp, CURVE_START_TEMP) \
+	F(n, auto_point3_temp, CURVE_FULL) \
+	F(n, auto_start, CURVE_START_PWM) \
+	F(n, auto_slope, CURVE_SLOPE) \
+	F(n, auto_hyst_raw, CURVE_HYST) \
+	F(n, auto_point1_temp_hyst, CURVE_OFF_HYST) \
+	F(n, auto_vector_full_temp, CURVE_VECTOR_FULL) \
+	CURVE_VECTOR(F, n, 1) \
+	CURVE_VECTOR(F, n, 2) \
+	CURVE_VECTOR(F, n, 3) \
+	CURVE_VECTOR(F, n, 4) \
+	CURVE_VECTOR(F, n, 5) \
+	CURVE_VECTOR(F, n, 6) \
+	CURVE_VECTOR(F, n, 7) \
+	CURVE_VECTOR(F, n, 8) \
+	CURVE_VECTOR(F, n, 9)
+
+CURVE_CHANNEL(CURVE_ATTR, 1)
+CURVE_CHANNEL(CURVE_ATTR, 2)
+CURVE_CHANNEL(CURVE_ATTR, 3)
+CURVE_CHANNEL(CURVE_ATTR, 4)
+CURVE_CHANNEL(CURVE_ATTR, 5)
+CURVE_CHANNEL(CURVE_ATTR, 6)
+CURVE_CHANNEL(CURVE_ATTR, 7)
+
+static struct attribute *it87_attributes_curve[] = {
+	CURVE_CHANNEL(CURVE_PTR, 1)
+	CURVE_CHANNEL(CURVE_PTR, 2)
+	CURVE_CHANNEL(CURVE_PTR, 3)
+	CURVE_CHANNEL(CURVE_PTR, 4)
+	CURVE_CHANNEL(CURVE_PTR, 5)
+	CURVE_CHANNEL(CURVE_PTR, 6)
+	CURVE_CHANNEL(CURVE_PTR, 7)
+	NULL
+};
+
+static umode_t it87_curve_is_visible(struct kobject *kobj,
+				    struct attribute *attr, int index)
+{
+	struct it87_data *data = dev_get_drvdata(kobj_to_dev(kobj));
+	struct sensor_device_attribute_2 *sa =
+		to_sensor_dev_attr_2(container_of(attr, struct device_attribute, attr));
+	struct it87_curve_field f;
+
+	return it87_curve_field(data, sa->nr, sa->index, &f) ? 0 : attr->mode;
+}
+
+static const struct attribute_group it87_group_curve = {
+	.attrs = it87_attributes_curve,
+	.is_visible = it87_curve_is_visible,
+};
+
 static umode_t it87_pwm_is_visible(struct kobject *kobj,
 				   struct attribute *attr, int index)
 {
@@ -6701,8 +7407,10 @@ static umode_t it87_pwm_is_visible(struct kobject *kobj,
 	int i = index / 4;	/* pwm index */
 	int a = index % 4;	/* attribute index */
 
-	/* H2RAM G2/G3 currently exposes only enable + direct PWM duty. */
+	/* H2RAM has no conventional frequency control. */
 	if (it87_uses_h2ram_vectors(data, i) && a >= 2)
+		return 0;
+	if (a == 3 && it87_curve_engine(data, i) != CURVE_NONE)
 		return 0;
 
 	if (!(data->has_pwm & BIT(i)))
@@ -6750,7 +7458,7 @@ static struct attribute *it87_attributes_pwm[] = {
 	&sensor_dev_attr_pwm6_freq.dev_attr.attr,
 	&sensor_dev_attr_pwm6_auto_channels_temp.dev_attr.attr,
 
-	/* IT57xx extension: no freq or vector attributes are exported. */
+	/* IT57xx extension: curve attributes are in it87_group_curve. */
 	&sensor_dev_attr_pwm7_enable.dev_attr.attr,
 	&sensor_dev_attr_pwm7.dev_attr.attr,
 
@@ -6770,7 +7478,7 @@ static umode_t it87_auto_pwm_is_visible(struct kobject *kobj,
 	int i = index / 11;	/* pwm index */
 	int a = index % 11;	/* attribute index */
 
-	/* H2RAM vector tables are intentionally not exposed through sysfs. */
+	/* H2RAM automatic attributes are in it87_group_curve. */
 	if (data->h2ram_sf_gen != IT87_H2RAM_SF_NONE)
 		return 0;
 
@@ -6782,7 +7490,7 @@ static umode_t it87_auto_pwm_is_visible(struct kobject *kobj,
 			a++;
 	}
 
-	if (!(data->has_pwm & BIT(i)))
+	if (!(data->has_pwm & BIT(i)) || it87_curve_engine(data, i) != CURVE_NONE)
 		return 0;
 
 	if (has_newer_autopwm(data)) {
@@ -8403,6 +9111,8 @@ static int it87_probe(struct platform_device *pdev)
 
 	if (enable_pwm_interface)
 	{
+		int group = data->has_noise ? 5 : 4;
+
 		data->has_pwm = BIT(ARRAY_SIZE(IT87_REG_PWM)) - 1;
 		data->has_pwm &= ~sio_data->skip_pwm;
 
@@ -8411,12 +9121,12 @@ static int it87_probe(struct platform_device *pdev)
 			data->has_pwm |= (BIT(data->it57xx_fans) - 1)
 					 << IT87_H2RAM_BASE_FANS;
 
-		data->groups[data->has_noise ? 5 : 4] = &it87_group_pwm;
-		/* H2RAM vectors are BIOS-owned in this barebones implementation. */
+		data->groups[group++] = &it87_group_pwm;
+		/* Conventional automatic attributes remain for older engines. */
 		if ((has_old_autopwm(data) || has_newer_autopwm(data)) &&
 		    data->h2ram_sf_gen == IT87_H2RAM_SF_NONE)
-			data->groups[data->has_noise ? 6 : 5] =
-				&it87_group_auto_pwm;
+			data->groups[group++] = &it87_group_auto_pwm;
+		data->groups[group] = &it87_group_curve;
 	}
 
 	/*
