@@ -89,18 +89,13 @@ static int __maybe_unused it87_resume(struct device *dev);
 #endif
 
 /*
- *  Fix change in API since 6.4.0 - reference PR #142
+ * class_create() lost its owner argument in 6.4. Use a separate
+ * wrapper name to preserve the kernel's original macro on older kernels.
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
-#define class_create(name) class_create(THIS_MODULE, name)
+#define it87_class_create(name) class_create(THIS_MODULE, name)
+#else
+#define it87_class_create(name) class_create(name)
 #endif
 
-/*
- * devm_kzalloc_obj was added in 7.0
- */
-#ifndef devm_kzalloc_obj
-#define devm_kzalloc_obj(dev, p, ...) \
-	((typeof(p) *)devm_kzalloc((dev), sizeof(p), \
-		__VA_OPT__(__VA_ARGS__ + ) GFP_KERNEL))
-#endif
 #endif /* COMPAT_H */

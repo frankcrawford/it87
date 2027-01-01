@@ -250,6 +250,47 @@ static bool it87_acpi_sio_managed(void)
 	return it87_acpi_sio_enabled;
 }
 
+/*
+ * The exact overlap count is optional for external modules. Without it,
+ * do not grant the one-region HWM exceptions based on a boolean check.
+ */
+static int it87_acpi_io_overlaps(resource_size_t start, resource_size_t len)
+{
+#ifdef IT87_HAVE_ACPI_CHECK_ADDRESS_RANGE
+	return acpi_check_address_range(ACPI_ADR_SPACE_SYSTEM_IO, start,
+					len, false);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/*
+ * Strict ACPI enforcement can still distinguish an unused SIO pair from
+ * a conflicting pair. Lax/no enforcement cannot establish absence of a
+ * conflict. Fail closed when that distinction cannot be made.
+ */
+static bool it87_acpi_sio_conflict(int ioreg)
+{
+	int count = it87_acpi_io_overlaps(ioreg, 2);
+
+	if (count >= 0)
+		return count != 0;
+
+#ifdef IT87_HAVE_ACPI_RESOURCES_ARE_ENFORCED
+	if (acpi_resources_are_enforced()) {
+		struct resource res = {
+			.start = ioreg,
+			.end = ioreg + 1,
+			.flags = IORESOURCE_IO,
+			.name = DRVNAME,
+		};
+
+		return acpi_check_resource_conflict(&res) != 0;
+	}
+#endif
+	return true;
+}
+
 static int it87_acpi_sio_lock(int ioreg)
 {
 	unsigned int slot = ioreg == REG_4E;
@@ -262,13 +303,13 @@ static int it87_acpi_sio_lock(int ioreg)
 	 * firmware-owned pair with no known mutex unless explicitly overridden.
 	 */
 	if (it87_acpi_sio_enabled && !it87_sio_mutex_count[slot] &&
-	    acpi_check_address_range(ACPI_ADR_SPACE_SYSTEM_IO, ioreg, 2, false)) {
+	    it87_acpi_sio_conflict(ioreg)) {
 		if (!ignore_resource_conflict) {
-			pr_err_ratelimited("ACPI Super I/O conflict at 0x%x without a firmware mutex\n",
+			pr_err_ratelimited("ACPI Super I/O conflict or unknown ownership at 0x%x without a firmware mutex\n",
 					   ioreg);
 			return -EACCES;
 		}
-		pr_warn_ratelimited("Ignoring ACPI Super I/O conflict at 0x%x without a firmware mutex at user request\n",
+		pr_warn_ratelimited("Ignoring ACPI Super I/O conflict or unknown ownership at 0x%x without a firmware mutex at user request\n",
 				    ioreg);
 	}
 
@@ -1472,6 +1513,7 @@ struct it87_data {
 	u8 has_fan;		/* Bitfield, fans enabled */
 	u16 fan[NUM_FAN][2];	/* Register values, [nr][0]=fan, [1]=min */
 	u8 has_temp;		/* Bitfield, temp sensors enabled */
+	u8 temp_type_visible;	/* Probe-time sensor type visibility */
 	s8 temp[NUM_TEMP][4];	/* [nr][0]=temp, [1]=min, [2]=max, [3]=offset */
 	u8 num_temp_limit;	/* Number of temperature limit registers */
 	u8 num_temp_offset;	/* Number of temperature offset registers */
@@ -1525,7 +1567,9 @@ struct gigabyte_smi_regs {
 	u64 rdi;
 };
 
+#ifdef CONFIG_X86_64
 static DEFINE_MUTEX(gigabyte_smi_lock);
+#endif
 
 static u64 gigabyte_siv;
 static u64 gigabyte_lid;
@@ -1558,6 +1602,7 @@ struct gbw_siv_info {
 
 static int gigabyte_smi_call(struct gigabyte_smi_regs *regs)
 {
+#ifdef CONFIG_X86_64
 	unsigned long flags;
 	u64 cmd;
 	u64 status;
@@ -1593,6 +1638,10 @@ static int gigabyte_smi_call(struct gigabyte_smi_regs *regs)
 	}
 
 	return 0;
+#else
+	/* The vendor SMI register interface requires 64-bit registers. */
+	return -EOPNOTSUPP;
+#endif
 }
 
 static int gigabyte_read_id(u16 cmd, u64 *id)
@@ -1837,6 +1886,7 @@ static int it87_restore_gigabyte_noise_input(struct it87_data *data)
 }
 
 /* Convenience getters for individual SIV fields */
+#ifdef CONFIG_PCI
 static int gbw_siv_platform_id(u8 *platform)
 {
 	struct gbw_siv_info info;
@@ -1846,6 +1896,7 @@ static int gbw_siv_platform_id(u8 *platform)
 	*platform = info.platform;
 	return 0;
 }
+#endif
 
 static int gbw_siv_fan_count(u8 *count)
 {
@@ -1948,6 +1999,7 @@ enum it87_isabridge_type {
 
 /* ==== BEGIN: Global H2RAM / ISA-bridge MMIO manager and hybrid accessors ==== */
 
+#ifdef CONFIG_PCI
 /* checks for compatible skylake bridges */
 static bool cpu_is_skl_kbl_cfl_family(void)
 {
@@ -2115,6 +2167,13 @@ fallback:
 	       h->intel_isabridge_type == IT87_ISA_INTEL_GENERIC ?
 	       0 : -ENODEV;
 }
+#else
+static int it87_intel_init_hidden(struct it87_h2ram_handle *h,
+				  bool switch_mmio)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /* ----- Intel BIOS Data/Feature mask helpers ----- */
 
@@ -3652,9 +3711,10 @@ static bool it87_needs_extra_vector_disable(const struct it87_data *data)
 	        (data->type == it8688 && data->revision >= 0x02));
 }
 
+/* Callers have already validated the channel with it87_uses_h2ram_vectors(). */
 static u16 it87_h2ram_vector_base(const struct it87_data *data, int nr)
 {
-	if (it87_is_it57xx_channel(data, nr))
+	if (nr >= IT87_H2RAM_BASE_FANS)
 		return IT87_IT57XX_VECTOR[nr - IT87_H2RAM_BASE_FANS];
 
 	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G2)
@@ -6268,7 +6328,7 @@ static int __init gigabyte_ids_init(void)
 	else
 		pr_warn("Failed to read Gigabyte LID ID\n");
 
-	gigabyte_class = class_create("gigabyte");
+	gigabyte_class = it87_class_create("gigabyte");
 	if (IS_ERR(gigabyte_class)) {
 		ret = PTR_ERR(gigabyte_class);
 		gigabyte_class = NULL;
@@ -6507,7 +6567,7 @@ static umode_t it87_temp_is_visible(struct kobject *kobj,
 		return 0;
 
 	if (a == 3) {
-		if (get_temp_type(data, i) == 0)
+		if (!(data->temp_type_visible & BIT(i)))
 			return 0;
 		if (has_bank_sel(data))
 			return 0444;
@@ -7089,7 +7149,7 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 	err = 0;
 	sio_data->revision = superio_inb(sioaddr, DEVREV) & 0x0f;
 	direct_mmio = has_mmio(config);
-	bridge_mmio = has_bridge_mmio(config);
+	bridge_mmio = IS_ENABLED(CONFIG_PCI) && has_bridge_mmio(config);
 
 	/* IT8688 revision 2 uses the directly decoded EC MMIO aperture. */
 	if (sio_data->type == it8688 && sio_data->revision == 0x02) {
@@ -7123,8 +7183,8 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 		superio_select(sioaddr, H2RAM);
 		/* Read SMFI enable register */
 		enable = superio_inb(sioaddr, IT87_SMFI_ENABLE);
-		/* If SMFI is enabled Read MMIO base address */
-		if (enable) {
+		/* Bridge-backed H2RAM requires PCI; direct H2RAM does not. */
+		if (enable && (IS_ENABLED(CONFIG_PCI) || has_h2ram_direct(config))) {
 			reg  = superio_inb(sioaddr, IT87_SMFI_BASE_LOW);
 			reg1 = superio_inb(sioaddr, IT87_SMFI_BASE_HI);
 			/* If IT87952 compose 24 bit address */
@@ -7142,9 +7202,8 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 				base |= (u32)(reg & 0xF0) << 12;
 			}
 			sio_data->mmio_h2ram = 1;
-		}
-		/* If SMFI is disabled check if has ECIO and on AMD, if so, then enable ECIO */
-		else if ((boot_cpu_data.x86_vendor == X86_VENDOR_AMD) && has_h2ram_ecio(config)) {
+		} else if (!enable && boot_cpu_data.x86_vendor == X86_VENDOR_AMD &&
+			   has_h2ram_ecio(config)) {
 			pr_info("AMD platform with ECIO H2RAM detected, enabling ECIO backend\n");
 			sio_data->ecio_h2ram = 1;
 		}
@@ -8105,6 +8164,7 @@ static void it87_init_device(struct platform_device *pdev)
 static int it87_check_pwm(struct device *dev)
 {
 	struct it87_data *data = dev_get_drvdata(dev);
+	int tmp;
 
 	if (data->h2ram_sf_gen == IT87_H2RAM_SF_G2 ||
 	    data->h2ram_sf_gen == IT87_H2RAM_SF_G3)
@@ -8114,7 +8174,7 @@ static int it87_check_pwm(struct device *dev)
 	 * and polarity set to active low is sign that this is the case so we
 	 * disable pwm control to protect the user.
 	 */
-	int tmp = data->read(data, IT87_REG_FAN_CTL);
+	tmp = data->read(data, IT87_REG_FAN_CTL);
 
 	if ((tmp & 0x87) == 0) {
 		if (fix_pwm_polarity) {
@@ -8181,10 +8241,10 @@ static int it87_probe(struct platform_device *pdev)
 	const char             *hwmon_name;
 	int                    enable_pwm_interface;
 	struct device         *hwmon_dev;
-	int                    err;
+	int                    err, i;
 
 	sio_data->probe_access_error = 0;
-	data = devm_kzalloc_obj(dev, struct it87_data);
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
 
@@ -8378,6 +8438,11 @@ static int it87_probe(struct platform_device *pdev)
 	data->has_beep = !!sio_data->beep_pin;
 
 	it87_init_device(pdev);
+
+	/* Cache visibility while the indexed HWM and firmware locks are held. */
+	for (i = 0; i < data->num_temp_limit; i++)
+		if ((data->has_temp & BIT(i)) && get_temp_type(data, i))
+			data->temp_type_visible |= BIT(i);
 
 	/* IT57xx channels extend the IT879x G3 hwmon instance as fan4..fan7. */
 	if (data->it57xx_fans)
@@ -8758,8 +8823,7 @@ it87_acpi_hwm_lock_rule(struct resource *res)
 	    type != ACPI_TYPE_INTEGER ||
 	    ACPI_FAILURE(acpi_evaluate_integer(handle, NULL, NULL, &port)) ||
 	    port != res->start ||
-	    acpi_check_address_range(ACPI_ADR_SPACE_SYSTEM_IO, res->start,
-				     resource_size(res), false) != 1)
+	    it87_acpi_io_overlaps(res->start, resource_size(res)) != 1)
 		return IT87_ACPI_LOCK_UNKNOWN;
 
 	/*
@@ -8816,9 +8880,7 @@ static int __init it87_check_io_conflict(struct resource *res, bool global_lock)
 		if (dmi_data && dmi_data->unused_hwm_port &&
 		    res->start == dmi_data->unused_hwm_port &&
 		    resource_size(res) == IT87_EC_EXTENT &&
-		    acpi_check_address_range(ACPI_ADR_SPACE_SYSTEM_IO,
-					     res->start, resource_size(res),
-					     false) == 1) {
+		    it87_acpi_io_overlaps(res->start, resource_size(res)) == 1) {
 			pr_info("Allowing ACPI HWM I/O conflict for %pR (unused firmware region quirk)\n",
 				res);
 			return 0;
