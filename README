@@ -185,10 +185,49 @@ Device Support
  *            IT87952E  Super I/O chip w/LPC interface
  *            Sis950   A clone of the IT8705F
 
+Fan Control
+-----------
+
+The driver supports manual PWM control, full-speed overrides and hardware
+automatic fan curves. Temporary overrides save the active fan configuration
+and restore it when control is returned to the firmware, unless a pending
+automatic curve is applied in its place.
+
+Hardware vector controls are exposed on Gigabyte systems using the
+IT8686, IT8688, IT8689, IT8696 and IT8698, and secondary controllers with
+H2RAM G2/G3 firmware, including IT57xx extensions. The available attributes
+depend on the controller and firmware.
+
+An experimental common curve interface allows applications to program
+single-source hardware fan curves using temperature and PWM points.
+The number of supported points is reported by pwmN_auto_curve_max_points.
+The driver handles slope calculation and programming of the hardware
+vectors. The existing trip points and individual vector controls remain
+available for more advanced configurations.
+
+Where supported, automatic fan curve changes can be staged while the fan
+is in manual or full speed mode (pwmN_enable 1 or 0). Setting pwmN_enable
+to 2 validates and applies the pending configuration. Writing 0 to
+pwmN_auto_curve_pending discards pending changes without changing the
+override. Existing live automatic curve controls are still available.
+
+Note that pwmN_auto_channels_temp now uses the standard hwmon temperature
+channel bitmask rather than the previous one-based temperature selector.
+The previous selector is exposed as pwmN_auto_source where supported.
+For H2RAM G2/G3 the aggregate SmartFan temperature sources are available
+as temp7 through temp15 without changing the existing EC temperature
+indices.
+
+In automatic mode, base H2RAM G2/G3 channels report live PWM duty.
+Controllers without live feedback return ENODATA when reading pwmX.
+See the following documents for the supported interfaces and programming
+examples:
+
+* Documentation/it87-fan-control.md — fan control programming guide
+* Documentation/it87-vector-control.md — automatic curve attribute reference
+
 TODOS:
 ------
-
-Add vector support. This is the feature you see in the bios for setting automatic fan curves.
 
 Add OLED status monitoring and setting (for certain boards with this feature).
 
@@ -197,6 +236,42 @@ Add USB2DACUP voltage setting and monitoring (for certain boards with this featu
 
 CHANGELOG:
 =========
+
+SUPPORT NOTE - Jan 2027
+============
+
+Adds an experimental common interface for programming hardware fan curves
+using temperature and PWM points. The driver calculates the slopes,
+slope signs, PWM anchors and vector enable settings for the respective
+fan control engines. This supports up to 2 points for conventional
+single-ramp controllers, 3 for native additive vector controllers, 4
+for H2RAM G2, and 10 for native coordinate vector and H2RAM G3 controllers
+including IT57xx extension channels. The existing automatic trip points
+and raw vector controls are unchanged in meaning.
+
+Adds support for changing the automatic fan configuration while a
+supported fan is in manual or full speed mode. Changes are held by the
+driver until automatic mode is selected, at which point the configuration
+is validated and programmed. Pending changes can also be discarded.
+This avoids programming the running automatic curve one point at a time
+and preserves the original configuration for restoration. The hardware
+programming sequence itself is not atomic.
+
+Changes pwmN_auto_channels_temp to use the standard hwmon bitmask
+convention. Note that this changes the meaning of values used by
+existing userspace applications. Where supported, the previous
+one-based hardware selector is available as pwmN_auto_source.
+Native additive vector controllers report the combined mask of the
+active temperature sources.
+
+Adds the nine aggregate SmartFan temperature inputs on H2RAM G2/G3
+controllers as temp7_input through temp15_input, with corresponding
+labels. This allows the temperature channel mask to refer to the
+actual selectable sources without renumbering the existing inputs.
+
+The new curve interface has been covered by software regression testing
+but still needs hardware validation on the supported fan control engines.
+
 
 SUPPORT NOTE - Dec 2026
 ============
@@ -792,10 +867,11 @@ startup, consult lm_sensors's /etc/sensors.conf. (4 = thermistor;
 Fan speed control
 -----------------
 
-The fan speed control features are limited to manual PWM mode. Automatic
-"Smart Guardian" mode control handling is only implemented for older chips
-(see below.) However if you want to go for "manual mode" just write 1 to
-pwmN_enable.
+Manual fan speed control is selected by writing 1 to pwmN_enable.
+Hardware automatic fan control is supported on older and newer chips;
+the available controls depend on the fan control engine. See the Fan
+Control section above for the current interfaces and programming guides.
+The automatic control interface for older chips is described below.
 
 If you are only able to control the fan speed with very small PWM values,
 try lowering the PWM base frequency (pwm1_freq). Depending on the fan,
